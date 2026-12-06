@@ -376,11 +376,11 @@ def register_dump(metadata: Metadata) -> str:
     return "r"
 
 
-def dump_slot(metadata: Metadata, slot: Slot) -> list[str]:
+def dump_slot(metadata: Metadata, slot: Slot, *, include_label: bool = True) -> list[str]:
     address = slot_address(metadata, slot)
     dump = pointer_dump(metadata)
     label = quote_echo(f"{slot.category}: {slot.name} ({address})")
-    lines = [f'.echo "{label}"']
+    lines = [f'.echo "{label}"'] if include_label else []
     if slot.category in {"module_base", "api"}:
         lines.extend([f"{dump} {address} L1", f"ln poi({address})"])
     elif slot.category == "variable":
@@ -397,13 +397,9 @@ def dump_slot(metadata: Metadata, slot: Slot) -> list[str]:
 def checkpoint_header(metadata: Metadata, checkpoint: Checkpoint, symbol: Symbol) -> list[str]:
     ip = "rip" if metadata.architecture == "x64" else "eip"
     return [
-        ".echo \"==================================================\"",
-        f'.echo "{checkpoint.identifier}: {quote_echo(checkpoint.title)}"',
-        ".echo \"==================================================\"",
-        f'.echo "Architecture: {metadata.architecture}"',
+        f'.echo "==== {checkpoint.identifier}: {quote_echo(checkpoint.title)} ===="',
+        f'.echo "Architecture: {metadata.architecture}; expected: {quote_echo(checkpoint.evidence)}"',
         f".printf \"Relative offset: 0x%x\\n\", @{ip}-@$t0",
-        f'.echo "Label: {quote_echo(symbol.name)}"',
-        f'.echo "Expected: {quote_echo(checkpoint.evidence)}"',
     ]
 
 
@@ -442,13 +438,17 @@ def render_observation(metadata: Metadata, observation: Observation, symbol: Sym
         ]
     if kind == "slot_inspect":
         by_name = {slot.name: slot for slot in metadata.slots}
-        return [command for name in values["slots"] for command in dump_slot(metadata, by_name[name])]
+        return [command for name in values["slots"] for command in dump_slot(metadata, by_name[name], include_label=False)]
     if kind == "slot_category":
-        return [command for slot in slots_by_category(metadata, values["category"]) for command in dump_slot(metadata, slot)]
+        return [
+            command
+            for slot in slots_by_category(metadata, values["category"])
+            for command in dump_slot(metadata, slot, include_label=False)
+        ]
     if kind == "pe_export_context":
         commands = ['.echo "PE export context from declared module-base slots"']
         for slot in slots_by_category(metadata, "module_base"):
-            commands.extend(dump_slot(metadata, slot))
+            commands.extend(dump_slot(metadata, slot, include_label=False))
             commands.append(f"!dh poi({slot_address(metadata, slot)}) -f")
         return commands
     if kind == "relative_offset":
