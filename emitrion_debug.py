@@ -233,8 +233,10 @@ def load_metadata(symbols_path: Path, layout_path: Path, checkpoints_path: Path)
         category = require_string(raw_slot.get("category"), f"stack_layout.slots[{index}].category")
         if category not in SLOT_CATEGORIES:
             raise fail(f"stack_layout.slots[{index}].category has unknown value {category!r}")
-        if offset + size > frame_size:
-            raise fail(f"stack_layout.slots[{index}] exceeds stack_layout.frame_size")
+        if offset > frame_size:
+            raise fail(f"stack_layout.slots[{index}] starts below the stack frame")
+        if size > offset:
+            raise fail(f"stack_layout.slots[{index}] extends above ebp")
         slots.append(Slot(name, offset, size, category))
 
     symbol_names = {symbol.name for symbol in symbols}
