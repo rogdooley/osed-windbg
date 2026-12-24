@@ -11291,7 +11291,7 @@ var osed_bundle = (() => {
     },
     {
       name: "stackmap",
-      description: "Maps the call stack at crash time, classifying each slot as pattern bytes (PATTERN), verified return address (RET), saved frame pointer (SAVED_EBP), stale module pointer (STALE_PTR), null (NULL), or data (DATA). Reports controlled slot count, ROP room, and chain entry point.",
+      description: "Maps the call stack at crash time, separating pattern provenance (PATTERN), explicit control evidence (CONTROLLED_DATA), and repeated-byte inference (LIKELY_CONTROLLED_DATA). Chain entry remains pattern-specific.",
       usage: "dx @$osed().stackmap(depth?, patternLength?)",
       examples: [
         "dx @$osed().stackmap()",
@@ -11387,10 +11387,10 @@ var osed_bundle = (() => {
         value = true ? "1.0.4" : globalThis[key2];
         break;
       case "__OSED_BUILD_TIME__":
-        value = true ? "2026-11-27T16:59:58.889Z" : globalThis[key2];
+        value = true ? "2026-12-09T02:47:12.441Z" : globalThis[key2];
         break;
       case "__OSED_GIT_COMMIT__":
-        value = true ? "f93f929e17a4" : globalThis[key2];
+        value = true ? "0dfa41d98682" : globalThis[key2];
         break;
     }
     return typeof value === "string" && value.length > 0 ? value : fallback;
@@ -16815,6 +16815,19 @@ var osed_bundle = (() => {
     return [readString, findString, refsString, stringBytes];
   }
 
+  // src/analysis/stack_evidence.ts
+  var controlledRanges = [];
+  function setControlledStackRanges(ranges) {
+    controlledRanges = ranges.map((range) => __spreadValues({}, range));
+  }
+  function getControlledStackRanges() {
+    return controlledRanges.map((range) => __spreadValues({}, range));
+  }
+  function controlledRangeForSlot(address, pointerSize, ranges = controlledRanges) {
+    const end = address + BigInt(pointerSize);
+    return ranges.find((range) => address >= range.start && end <= range.end);
+  }
+
   // src/commands/find_stack_bytes.ts
   function stackBounds2(pointerSize) {
     if (pointerSize !== 4) {
@@ -16908,6 +16921,12 @@ var osed_bundle = (() => {
         }
         if (runsMode) {
           const runs = findByteRuns(buffer, pattern[0], options.maxResults);
+          setControlledStackRanges(runs.map((run) => ({
+            start: regs.sp + BigInt(run.start),
+            end: regs.sp + BigInt(run.end),
+            source: "find_stack_bytes",
+            detail: `find_stack_bytes run; byte=${formatHexByte(run.byte)}; ${run.end - run.start} bytes`
+          })));
           section("Stack Byte Runs");
           info(`Start: ${formatAddress(regs.sp, pointerSize)} (${((_a = regs.spName) != null ? _a : "sp").toUpperCase()})`);
           info(`Searched ${searchBytes} byte(s) in the current thread stack.`);
@@ -16937,6 +16956,7 @@ var osed_bundle = (() => {
             info("No byte runs found in the searched stack window.");
           }
           info("Scope: current thread stack only; runs stop at StackBase or the configured scan limit.");
+          info("Published run ranges for stackmap() as explicit control evidence in this debugger session.");
           return {
             command: "find_stack_bytes",
             args: options,
@@ -17142,6 +17162,7 @@ var osed_bundle = (() => {
   // src/analysis/stackmap.ts
   var CALL_NEAR_REL32 = 232;
   var CALL_INDIRECT_FF = 255;
+  var REPEATED_DATA_MIN_SLOTS = 8;
   function isCallInstruction(bytes) {
     if (bytes.length === 0) return false;
     if (bytes[0] === CALL_NEAR_REL32 && bytes.length >= 5) return true;
@@ -17188,6 +17209,8 @@ var osed_bundle = (() => {
       slot.classification = "PATTERN";
       slot.patternKind = pattern.kind;
       slot.patternOffset = pattern.offset;
+      slot.evidenceSource = "pattern";
+      slot.confidence = "established";
       slot.detail = `${pattern.kind} offset ${pattern.offset}`;
       return slot;
     }
@@ -17214,6 +17237,46 @@ var osed_bundle = (() => {
     }
     return slot;
   }
+  function isRepeatedByteValue(value, pointerSize) {
+    const byte = value & BigInt(255);
+    for (let shift = 8; shift < pointerSize * 8; shift += 8) {
+      if ((value >> BigInt(shift) & BigInt(255)) !== byte) return false;
+    }
+    return true;
+  }
+  function applyControlEvidence(slots, pointerSize) {
+    const declaredRanges = getControlledStackRanges();
+    for (const slot of slots) {
+      if (slot.classification !== "DATA") continue;
+      const range = controlledRangeForSlot(slot.address, pointerSize, declaredRanges);
+      if (!range) continue;
+      slot.classification = "CONTROLLED_DATA";
+      slot.evidenceSource = range.source;
+      slot.confidence = "established";
+      slot.detail = range.detail;
+    }
+    for (let start = 0; start < slots.length; ) {
+      const first = slots[start];
+      if (first.classification !== "DATA" || !isRepeatedByteValue(first.value, pointerSize)) {
+        start += 1;
+        continue;
+      }
+      let end = start + 1;
+      while (end < slots.length && slots[end].classification === "DATA" && slots[end].value === first.value && isRepeatedByteValue(slots[end].value, pointerSize)) {
+        end += 1;
+      }
+      if (end - start >= REPEATED_DATA_MIN_SLOTS) {
+        const word = pointerSize === 4 ? "DWORD" : "QWORD";
+        for (let index = start; index < end; index += 1) {
+          slots[index].classification = "LIKELY_CONTROLLED_DATA";
+          slots[index].evidenceSource = "repeated_byte_run";
+          slots[index].confidence = "inferred";
+          slots[index].detail = `repeated ${word} run; ${end - start} slots; threshold=${REPEATED_DATA_MIN_SLOTS}`;
+        }
+      }
+      start = end;
+    }
+  }
   function mapStack(sp, spName, ip, ipName, depth, patternLength) {
     const pointerSize = getPointerSize();
     const slotSize = pointerSize;
@@ -17234,9 +17297,12 @@ var osed_bundle = (() => {
       }
       slots.push(classifySlot(i * slotSize, slotAddr, value, pointerSize, sp, stackEnd, haystacks));
     }
+    applyControlEvidence(slots, pointerSize);
     const controlledCount = slots.filter(
-      (s) => s.classification === "PATTERN"
+      (s) => s.classification === "CONTROLLED_DATA"
     ).length;
+    const likelyControlledCount = slots.filter((s) => s.classification === "LIKELY_CONTROLLED_DATA").length;
+    const patternCount = slots.filter((s) => s.classification === "PATTERN").length;
     const liveFrames = slots.filter(
       (s) => s.classification === "RET" && s.callSiteVerified
     );
@@ -17270,6 +17336,8 @@ var osed_bundle = (() => {
       pointerSize,
       slots,
       controlledCount,
+      likelyControlledCount,
+      patternCount,
       liveFrameCount,
       firstLiveRetOffset,
       ropRoom,
@@ -17281,7 +17349,7 @@ var osed_bundle = (() => {
   function createStackmapCommand() {
     return {
       name: "stackmap",
-      description: "Maps the call stack at crash time, classifying each slot as pattern bytes, live return address, saved frame pointer, or data.",
+      description: "Maps the call stack at crash time with pattern, explicit-control, and repeated-data evidence separated.",
       usage: "dx @$osed().stackmap(depth?, patternLength?)",
       examples: [
         "dx @$osed().stackmap()",
@@ -17330,7 +17398,7 @@ var osed_bundle = (() => {
     };
   }
   function renderStackMap(result3) {
-    var _a, _b, _c, _d;
+    var _a, _b, _c;
     const { pointerSize, slots, spName } = result3;
     const ipLabel = (_a = result3.ipName) != null ? _a : pointerSize === 8 ? "RIP" : "EIP";
     const spLabel = spName.toUpperCase();
@@ -17343,9 +17411,9 @@ var osed_bundle = (() => {
     const rows = [];
     while (i < slots.length) {
       const slot = slots[i];
-      if (slot.classification === "PATTERN") {
+      if (slot.classification === "PATTERN" || slot.classification === "CONTROLLED_DATA" || slot.classification === "LIKELY_CONTROLLED_DATA") {
         let runEnd = i + 1;
-        while (runEnd < slots.length && slots[runEnd].classification === "PATTERN") {
+        while (runEnd < slots.length && slots[runEnd].classification === slot.classification) {
           runEnd++;
         }
         const runLength = runEnd - i;
@@ -17356,15 +17424,15 @@ var osed_bundle = (() => {
         } else {
           rows.push(formatSlotRow(slots[i], spLabel, pointerSize));
           rows.push(formatSlotRow(slots[i + 1], spLabel, pointerSize));
-          const firstOffset = (_b = slots[i].patternOffset) != null ? _b : 0;
-          const lastOffset = (_c = slots[runEnd - 1].patternOffset) != null ? _c : 0;
-          const kind = (_d = slots[i].patternKind) != null ? _d : "pattern";
+          const firstOffset = slots[i].patternOffset;
+          const lastOffset = slots[runEnd - 1].patternOffset;
+          const kind = (_c = (_b = slots[i].patternKind) != null ? _b : slots[i].evidenceSource) != null ? _c : "data";
           rows.push({
             Offset: "\xB7\xB7\xB7",
             Address: "",
             Value: "",
-            Class: `PATTERN \xD7${runLength - 3}`,
-            Detail: `contiguous, ${kind} ${firstOffset}\u2013${lastOffset}`
+            Class: `${slot.classification} \xD7${runLength - 3}`,
+            Detail: firstOffset !== void 0 && lastOffset !== void 0 ? `contiguous, ${kind} ${firstOffset}\u2013${lastOffset}` : `contiguous, ${kind}`
           });
           rows.push(formatSlotRow(slots[runEnd - 1], spLabel, pointerSize));
         }
@@ -17385,7 +17453,9 @@ var osed_bundle = (() => {
       rows
     );
     section("SUMMARY");
-    info(`Controlled slots: ${result3.controlledCount}`);
+    info(`Controlled slots: ${result3.controlledCount} (declared)`);
+    info(`Likely controlled slots: ${result3.likelyControlledCount} (repeated-byte heuristic)`);
+    info(`Pattern-derived slots: ${result3.patternCount}`);
     info(`Live frames (CALL verified): ${result3.liveFrameCount}`);
     info(
       `ROP room: ${result3.ropRoom} bytes${result3.firstLiveRetOffset !== void 0 ? ` (before first live RET at ${spLabel}+0x${result3.firstLiveRetOffset.toString(16).toUpperCase()})` : " (no live RET found in scan range)"}`
@@ -17435,6 +17505,8 @@ var osed_bundle = (() => {
       pointerSize: ps,
       slotCount: result3.slots.length,
       controlledCount: result3.controlledCount,
+      likelyControlledCount: result3.likelyControlledCount,
+      patternCount: result3.patternCount,
       liveFrameCount: result3.liveFrameCount,
       firstLiveRetOffset: result3.firstLiveRetOffset,
       ropRoom: result3.ropRoom,
@@ -17449,7 +17521,9 @@ var osed_bundle = (() => {
         patternOffset: slot.patternOffset,
         module: slot.module,
         moduleOffset: slot.moduleOffset !== void 0 ? `0x${slot.moduleOffset.toString(16).toUpperCase()}` : void 0,
-        callSiteVerified: slot.callSiteVerified
+        callSiteVerified: slot.callSiteVerified,
+        evidenceSource: slot.evidenceSource,
+        confidence: slot.confidence
       }))
     };
   }

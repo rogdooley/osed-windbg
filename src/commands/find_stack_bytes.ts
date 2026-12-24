@@ -3,6 +3,7 @@ import { getPointerSize, readMemory, readPointer } from "../core/memory";
 import * as out from "../core/output";
 import { Command, CommandResult } from "../core/registry";
 import { findByteRuns } from "../logic/controlled_region";
+import { setControlledStackRanges } from "../analysis/stack_evidence";
 import { readRegisters } from "./triage";
 
 type StackBounds = {
@@ -106,6 +107,12 @@ export function createFindStackBytesCommand(): Command {
       }
       if (runsMode) {
         const runs = findByteRuns(buffer, pattern[0], options.maxResults as number);
+        setControlledStackRanges(runs.map((run) => ({
+          start: regs.sp! + BigInt(run.start),
+          end: regs.sp! + BigInt(run.end),
+          source: "find_stack_bytes" as const,
+          detail: `find_stack_bytes run; byte=${out.formatHexByte(run.byte)}; ${run.end - run.start} bytes`,
+        })));
         out.section("Stack Byte Runs");
         out.info(`Start: ${out.formatAddress(regs.sp, pointerSize)} (${(regs.spName ?? "sp").toUpperCase()})`);
         out.info(`Searched ${searchBytes} byte(s) in the current thread stack.`);
@@ -135,6 +142,7 @@ export function createFindStackBytesCommand(): Command {
           out.info("No byte runs found in the searched stack window.");
         }
         out.info("Scope: current thread stack only; runs stop at StackBase or the configured scan limit.");
+        out.info("Published run ranges for stackmap() as explicit control evidence in this debugger session.");
         return {
           command: "find_stack_bytes",
           args: options,

@@ -107,6 +107,35 @@ dx @$osed().math(0xFFFFFFD6, 32)  ; hex/signed/unsigned/LE bytes
 
 `math()` formats integers as hex, signed, unsigned, little-endian bytes, and two's complement for the selected width (`8`, `16`, `32`, or `64`; default `32`).
 
+### Stack map and code caves
+
+`stackmap()` separates cyclic-pattern provenance, operator-declared control,
+and repeated-byte inference so that a helpful heuristic is never presented as
+proof. To mark a known filler range as explicit control evidence for the
+current debugger session, use `find_stack_bytes` in `"runs"` mode before
+calling `stackmap()`:
+
+```text
+dx @$osed().find_stack_bytes("43", 200, 4096, "runs")
+dx @$osed().stackmap(128, 20000)
+```
+
+`PATTERN` is the only source used for the stackmap chain-entry recommendation.
+The `CONTROLLED_DATA` ranges above are operator-requested evidence;
+`LIKELY_CONTROLLED_DATA` is only a repeated-byte heuristic. Re-run the search
+after changing stops or restarting the target.
+
+Find potential staging locations in loaded PE sections with:
+
+```text
+dx @$osed().code_caves("essfunc", 100)
+dx @$osed().code_caves("essfunc", 50, 25, "00 0A 0D", "EXEC")
+```
+
+The result distinguishes executable, writable, and unknown regions and warns
+when ASLR or address bad characters make a cave unsuitable for the requested
+use. A cave is a candidate, not proof that an application path can safely use it.
+
 ### SEH
 
 ```
@@ -131,7 +160,7 @@ dx @$osed().rop_template("VirtualProtect", "essfunc")        ; PUSHAD skeleton
 
 `find_bytes(module, ...)` searches PE sections in the named loaded module. By default it searches executable sections only, which makes it useful for gadget hunting and opcode checks in module-backed memory.
 
-`find_stack_bytes(bytes, ...)` searches the current thread stack starting at `ESP`/`RSP`. With a single byte and `"runs"` mode, it reports maximal contiguous regions, their DWORD capacity, and the first mismatch without reading beyond the stack window or scan limit. It does not search the heap or arbitrary process memory.
+`find_stack_bytes(bytes, ...)` searches the current thread stack starting at `ESP`/`RSP`. With a single byte and `"runs"` mode, it reports maximal contiguous regions, their DWORD capacity, and the first mismatch without reading beyond the stack window or scan limit. Those operator-requested run ranges are available to a later `stackmap()` invocation in the same debugger session as explicit control evidence. It does not search the heap or arbitrary process memory.
 
 `find_mem_bytes(address, length, bytes, ...)` searches an explicit readable memory range that you provide. Use it for stack, heap, mapped regions, or module-backed memory when you already know the address window you want to inspect.
 
@@ -250,6 +279,24 @@ dx @$osed().rop.memory_plan(0x218)          ; with base offset matching your buf
 `rop.chain_edit` supports iterative editing — run it repeatedly to refine a chain. Each edit shows a before/after diff, checks badchar safety, and warns about side effects.
 
 `rop.memory_plan` shows each DWORD with its byte offset, hex value, role (gadget/value/filler/retN pad/placeholder), badchar safety, and semantic comment.
+
+#### Corpus lifecycle and chain review
+
+Live corpora are tied to the target that produced them. Save a corpus for later
+inspection, but validate imported addresses before querying or building:
+
+```text
+dx @$osed().rop.corpus.export("C:\\labs\\rop-corpus.json")
+dx @$osed().rop.corpus.import("C:\\labs\\rop-corpus.json")
+dx @$osed().rop.corpus.validate()
+dx @$osed().rop.corpus.report("C:\\labs\\rop-gadgets.txt")
+```
+
+After a target relaunch, use `rop.corpus.rescan()` to rebuild the live corpus
+with its prior bad-character set. For a generated chain, inspect a specific
+gadget with `rop.gadget_info(address)`, review the DWORD layout with
+`rop.memory_plan()`, run `rop.verify()`, and use `rop.prove("guided")` for
+stop-by-stop debugger evidence. `rop.prove` does not continue the process.
 
 #### Pivot finder
 

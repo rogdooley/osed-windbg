@@ -22,11 +22,13 @@ Use `dx @$osed().last_result()` to inspect the full structured `CommandResult`.
 | `findmsp` | `dx @$osed().findmsp(patternLength?, stackBytes?, probeBytes?)` | `dx @$osed().findmsp(20000, 4096)` | Comprehensive cyclic-pattern offset scan across all registers, dword-aligned stack slots, SEH record fields, and pointer targets. Reports pattern offset and a confidence per hit (EXACT = unique offset, CONSERVATIVE = repeats). |
 | `memory` | `dx @$osed().memory(address)` | `dx @$osed().memory(0x0012F800)` | Returns normalized region evidence. Unknown semantic flags are `null`; raw numeric metadata is preserved. |
 | `landing` | `dx @$osed().landing(address?)` | `dx @$osed().landing()` | Returns byte-range and memory observations at an explicit address or ESP/RSP. |
+| `stackmap` | `dx @$osed().stackmap(depth?, patternLength?)` | `dx @$osed().stackmap(128, 20000)` | Maps stack slots at the current stop. Pattern provenance, operator-declared control, and repeated-byte inference remain distinct. |
 | `math` | `dx @$osed().math(value, bits?)` | `dx @$osed().math(0xFFFFFFD6, 32)` | Formats integers as hex, signed, unsigned, little-endian bytes, and two's complement. |
+| `version` | `dx @$osed().version()` | `dx @$osed().version()` | Shows the bundle version and embedded build metadata. |
 | `modules` | `dx @$osed().modules(filter?)` | `dx @$osed().modules("essfunc")` | Lists modules and mitigation state. |
 | `rop_find` | `dx @$osed().rop_find(module?, maxResults?, executableOnly?, mode?)` | `dx @$osed().rop_find("essfunc")` | Flat alias for legacy ROP exploration and module triage. |
 | `find_bytes` | `dx @$osed().find_bytes(module, bytes, maxResults?, executableOnly?, mode?)` | `dx @$osed().find_bytes("vulnserver", "FF E4")` | Finds byte sequences in PE sections of the named loaded module. By default this searches executable sections only. |
-| `find_stack_bytes` | `dx @$osed().find_stack_bytes(bytes, maxResults?, stackBytes?, mode?)` | `dx @$osed().find_stack_bytes("43 43 43 43")` | Finds byte sequences in the current thread stack only, starting at `ESP`/`RSP`. Pass `"runs"` with a single byte to report contiguous regions and their first boundary. Does not search heap or arbitrary process memory. |
+| `find_stack_bytes` | `dx @$osed().find_stack_bytes(bytes, maxResults?, stackBytes?, mode?)` | `dx @$osed().find_stack_bytes("43 43 43 43")` | Finds byte sequences in the current thread stack only, starting at `ESP`/`RSP`. Pass `"runs"` with a single byte to report contiguous regions and their first boundary; those operator-requested ranges become explicit control evidence for a later `stackmap()` in the same debugger session. Does not search heap or arbitrary process memory. |
 | `find_mem_bytes` | `dx @$osed().find_mem_bytes(address, length, bytes, maxResults?)` | `dx @$osed().find_mem_bytes(0x14800000, 0x16000, "43 43 43 43")` | Finds byte sequences in an explicit readable live-memory range. Use this for stack, heap, mapped regions, or module-backed memory when you already know the address window. |
 | `find_ptr` | `dx @$osed().find_ptr(instruction, module?, badchars?, maxResults?, executableOnly?)` | `dx @$osed().find_ptr("jmp esp", "essfunc", "00 0A 0D")` | Searches executable memory for an instruction and filters surviving pointers whose address contains no bad characters. Composable filter stack; the live-memory feed for the ROP layer. |
 | `rop_suggest` | `dx @$osed().rop_suggest(module?, maxResults?, executableOnly?, mode?, engine?)` | `dx @$osed().rop_suggest("essfunc", 50, true, "fast", "semantic")` | Suggests validated gadget patterns. |
@@ -37,6 +39,7 @@ Use `dx @$osed().last_result()` to inspect the full structured `CommandResult`.
 | `encode` | `dx @$osed().encode(shellcode, exclude?, key?)` | `dx @$osed().encode("FC E8 ...", "00 0A 0D")` | XOR-encodes shellcode to avoid bad characters. |
 | `nop` | `dx @$osed().nop(length, byte?)` | `dx @$osed().nop(16)` | Generates a NOP sled. |
 | `rop_template` | `dx @$osed().rop_template(api?, module?)` | `dx @$osed().rop_template("VirtualProtect", "essfunc")` | Prints a commented ROP chain skeleton. Supports VirtualProtect, WriteProcessMemory, LoadLibraryA, GetProcAddress. |
+| `code_caves` | `dx @$osed().code_caves(module?, minSize?, maxResults?, badChars?, capability?)` | `dx @$osed().code_caves("essfunc", 100)` | Finds padding caves in PE sections and classifies their permissions, stability, and bad-character suitability. |
 
 ### Help Model
 
@@ -85,6 +88,29 @@ Use the byte-search helpers by memory scope:
 - `findmsp(...)`: cyclic-pattern correlation across registers, stack slots, pointer targets, and SEH fields.
 
 `find_bytes()` intentionally does not search stack or heap memory. On zero hits it prints a scope line to make that explicit.
+
+## Stack Control Evidence
+
+`stackmap()` is an evidence map, not a claim that every interesting stack value
+is attacker controlled. It keeps three sources separate:
+
+- `PATTERN`: cyclic-pattern bytes with a resolved offset. Only this class is
+  used for the chain-entry recommendation.
+- `CONTROLLED_DATA`: a range the operator explicitly declared in this debugger
+  session by running `find_stack_bytes(singleByte, ..., "runs")`.
+- `LIKELY_CONTROLLED_DATA`: a repeated-byte heuristic. It is useful for
+  triage, but is not promoted to proven control.
+
+For a marker-filled payload, establish the declared evidence first, then map
+the stack:
+
+```text
+dx @$osed().find_stack_bytes("43", 200, 4096, "runs")
+dx @$osed().stackmap(128, 20000)
+```
+
+The published ranges are session-local: run the byte search again after a
+relaunch, a new crash, or a change in stack position.
 
 ## Analysis Evidence Helpers
 
@@ -222,7 +248,8 @@ The `rop` runtime namespace includes semantic gadget queries, corpus-backed chai
 
 ### Calling conventions and option reference
 
-WinDbg `dx` does **not** accept JavaScript object literals such as `{target:"..."}`. Use the positional forms documented below.
+The positional forms below work directly in the `dx` evaluator. Where a helper
+also accepts an options object, `help("<helper>")` shows the supported shape.
 
 | Command | Positional options | Notes |
 | --- | --- | --- |
@@ -265,6 +292,17 @@ dx @$osed().rop.query("terminator", "CALL", false, true)
 | `rop.frame_va` | `dx @$osed().rop.frame_va(virtualAlloc?, returnAddress?, lpAddress?, dwSize?, flAllocationType?, flProtect?, badchars?)` | `dx @$osed().rop.frame_va(0x7C809AE1)` | Flat VirtualAlloc stdcall frame. Requires no loaded ROP corpus. Defaults `dwSize = 0x201`, `flAllocationType = 0x1000`, and `flProtect = 0x40`; concrete values are checked against `badchars`. |
 | `rop.generate` | `dx @$osed().rop.generate(api, shellcode?, badchars?, module?, offset?)` | `dx @$osed().rop.generate("auto", "", "00 0A 0D", "MSA2Mfilter03", 780)` | One-command exploit generator. `"auto"` enumerates all DEP-bypass APIs, scores by IAT availability and badchars, and selects the best. Auto-discovers IAT slot, writable buffer, and return gadget. Builds a `slot_call` chain, XOR-encodes shellcode, and emits a complete Python exploit. Requires a loaded corpus. |
 | `rop.verify` | `dx @$osed().rop.verify(chain?, badchars?, api?)` | `dx @$osed().rop.verify("", "00 0A 0D")` | Chain verifier. Inspects a generated or manually supplied ROP chain for bad characters (byte-level LE serialization), unresolved placeholders, stack consumption, and register side effects. Produces a DWORD-by-DWORD trace with ESP movement and register state. Read-only — never modifies the chain. |
+| `rop.prove` | `dx @$osed().rop.prove(modeOrAction?)` | `dx @$osed().rop.prove("guided")` | Guides debugger-backed checkpoint verification. It can set one one-shot breakpoint but never resumes execution for you. |
+| `rop.build` | `dx @$osed().rop.build(api, module?, badchars?, path?)` | `dx @$osed().rop.build("VirtualAlloc", "essfunc", "00 0A 0D", "C:\\labs\\exploit.py")` | Runs the generator and optionally writes its Python output to a file. Requires an active corpus. |
+| `rop.equiv` | `dx @$osed().rop.equiv(register, value, badchars?, preserve?)` | `dx @$osed().rop.equiv("eax", 0x40, "00 0A 0D")` | Lists value-construction recipes ranked by stack cost. |
+| `rop.setup` | `dx @$osed().rop.setup("reg=value ...", badchars?)` | `dx @$osed().rop.setup("edi=0x10001000 ebx=0x40", "00 0A 0D")` | Plans a clobber-aware register setup sequence, including compatible multi-pop gadgets. |
+| `rop.frame_write` | `dx @$osed().rop.frame_write(buf, words, badchars?)` | `dx @$osed().rop.frame_write("0x00420000", "API RET ARG1", "00 0A 0D")` | Writes a stdcall frame into a writable buffer at runtime and pivots to it. Requires suitable corpus gadgets. |
+| `rop.slot_call` | `dx @$osed().rop.slot_call(buf, iatSlot, frame, badchars?, entrySkew?)` | `dx @$osed().rop.slot_call("0x00420000", "0x1005D060", "RET ARG1 ARG2", "00 0A 0D")` | Builds an IAT-slot dereference and dispatch sequence so an ASLR'd API address is not embedded in the payload. |
+| `rop.gadget_info` | `dx @$osed().rop.gadget_info(address)` | `dx @$osed().rop.gadget_info(0x10154112)` | Shows a gadget's semantic effects, side effects, locations, and byte safety. |
+| `rop.chain_edit` | `dx @$osed().rop.chain_edit(stepIndex, address)` | `dx @$osed().rop.chain_edit(0, 0x625011AF)` | Replaces a gadget in the last generated chain and re-emits the Python layout. |
+| `rop.memory_plan` | `dx @$osed().rop.memory_plan(baseOffset?)` | `dx @$osed().rop.memory_plan(0x218)` | Visualizes the last generated chain DWORD-by-DWORD. |
+| `rop.corpus.report` | `dx @$osed().rop.corpus.report(path?)` | `dx @$osed().rop.corpus.report("C:\\labs\\rop-gadgets.txt")` | Prints or writes a human-readable, deterministic gadget inventory. |
+| `rop.corpus.rescan` | `dx @$osed().rop.corpus.rescan(modules?)` | `dx @$osed().rop.corpus.rescan()` | Rebuilds a live corpus after a target relaunch, retaining its bad-character set. |
 
 Capability inventory counts are unique semantic gadgets, not the number of
 address aliases. An RP++ export without module provenance validates only saved

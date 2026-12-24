@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from "vitest";
-import { classifySlot, type StackSlot } from "../src/analysis/stackmap";
+import { classifySlot, mapStack, type StackSlot } from "../src/analysis/stackmap";
+import { setControlledStackRanges } from "../src/analysis/stack_evidence";
 import { generateMsfPattern, generateCyclicPattern } from "../src/logic/pattern_logic";
 
 vi.mock("../src/commands/modules", () => ({
@@ -23,9 +24,11 @@ vi.mock("../src/commands/modules", () => ({
   listModulesWithMitigations: () => [],
 }));
 
+const stackWords = new Map<bigint, bigint>();
+
 vi.mock("../src/core/memory", () => ({
   getPointerSize: () => 4 as 4 | 8,
-  readPointer: () => BigInt(0),
+  readPointer: (address: bigint) => stackWords.get(address) ?? BigInt(0),
   tryReadMemory: (address: bigint, length: number) => {
     const callAddr = BigInt("0x625011FE");
     if (address === callAddr && length >= 5) {
@@ -128,5 +131,50 @@ describe("stackmap slot classification", () => {
     const fakeValue = BigInt(dword >>> 0);
     const slot = classify(offsetInStack, fakeValue);
     expect(slot.classification).toBe("PATTERN");
+  });
+
+  test("uses an explicit stack-byte range as established control evidence", () => {
+    const mapSp = BigInt("0x01900000");
+    for (let offset = 0; offset < 32; offset += 4) {
+      stackWords.set(mapSp + BigInt(offset), BigInt("0x43434343"));
+    }
+    setControlledStackRanges([{
+      start: mapSp,
+      end: mapSp + BigInt(32),
+      source: "find_stack_bytes",
+      detail: "find_stack_bytes run; byte=0x43; 32 bytes",
+    }]);
+
+    const result = mapStack(mapSp, "esp", undefined, undefined, 8, 10000);
+
+    expect(result.controlledCount).toBe(8);
+    expect(result.likelyControlledCount).toBe(0);
+    expect(result.patternCount).toBe(0);
+    expect(result.slots[0]).toMatchObject({
+      classification: "CONTROLLED_DATA",
+      evidenceSource: "find_stack_bytes",
+      confidence: "established",
+    });
+    setControlledStackRanges([]);
+    stackWords.clear();
+  });
+
+  test("labels a repeated-byte run as inferred without making it chain-entry evidence", () => {
+    const mapSp = BigInt("0x01910000");
+    for (let offset = 0; offset < 32; offset += 4) {
+      stackWords.set(mapSp + BigInt(offset), BigInt("0x43434343"));
+    }
+
+    const result = mapStack(mapSp, "esp", undefined, undefined, 8, 10000);
+
+    expect(result.controlledCount).toBe(0);
+    expect(result.likelyControlledCount).toBe(8);
+    expect(result.patternCount).toBe(0);
+    expect(result.slots[0]).toMatchObject({
+      classification: "LIKELY_CONTROLLED_DATA",
+      evidenceSource: "repeated_byte_run",
+      confidence: "inferred",
+    });
+    stackWords.clear();
   });
 });

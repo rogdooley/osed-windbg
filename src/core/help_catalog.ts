@@ -568,7 +568,7 @@ export const NAMESPACE_HELP_ENTRIES: HelpEntry[] = [
   },
   {
     name: "stackmap",
-    description: "Maps the call stack at crash time, classifying each slot as pattern bytes (PATTERN), verified return address (RET), saved frame pointer (SAVED_EBP), stale module pointer (STALE_PTR), null (NULL), or data (DATA). Reports controlled slot count, ROP room, and chain entry point.",
+    description: "Maps the call stack at crash time, separating pattern provenance (PATTERN), explicit control evidence (CONTROLLED_DATA), and repeated-byte inference (LIKELY_CONTROLLED_DATA). Chain entry remains pattern-specific.",
     usage: "dx @$osed().stackmap(depth?, patternLength?)",
     examples: [
       "dx @$osed().stackmap()",

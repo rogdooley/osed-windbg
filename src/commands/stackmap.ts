@@ -7,7 +7,7 @@ import { mapStack, StackMapResult } from "../analysis/stackmap";
 export function createStackmapCommand(): Command {
   return {
     name: "stackmap",
-    description: "Maps the call stack at crash time, classifying each slot as pattern bytes, live return address, saved frame pointer, or data.",
+    description: "Maps the call stack at crash time with pattern, explicit-control, and repeated-data evidence separated.",
     usage: "dx @$osed().stackmap(depth?, patternLength?)",
     examples: [
       "dx @$osed().stackmap()",
@@ -76,9 +76,9 @@ function renderStackMap(result: StackMapResult): void {
   while (i < slots.length) {
     const slot = slots[i];
 
-    if (slot.classification === "PATTERN") {
+    if (slot.classification === "PATTERN" || slot.classification === "CONTROLLED_DATA" || slot.classification === "LIKELY_CONTROLLED_DATA") {
       let runEnd = i + 1;
-      while (runEnd < slots.length && slots[runEnd].classification === "PATTERN") {
+      while (runEnd < slots.length && slots[runEnd].classification === slot.classification) {
         runEnd++;
       }
       const runLength = runEnd - i;
@@ -90,15 +90,17 @@ function renderStackMap(result: StackMapResult): void {
       } else {
         rows.push(formatSlotRow(slots[i], spLabel, pointerSize));
         rows.push(formatSlotRow(slots[i + 1], spLabel, pointerSize));
-        const firstOffset = slots[i].patternOffset ?? 0;
-        const lastOffset = slots[runEnd - 1].patternOffset ?? 0;
-        const kind = slots[i].patternKind ?? "pattern";
+        const firstOffset = slots[i].patternOffset;
+        const lastOffset = slots[runEnd - 1].patternOffset;
+        const kind = slots[i].patternKind ?? slots[i].evidenceSource ?? "data";
         rows.push({
           Offset: "···",
           Address: "",
           Value: "",
-          Class: `PATTERN ×${runLength - 3}`,
-          Detail: `contiguous, ${kind} ${firstOffset}–${lastOffset}`,
+          Class: `${slot.classification} ×${runLength - 3}`,
+          Detail: firstOffset !== undefined && lastOffset !== undefined
+            ? `contiguous, ${kind} ${firstOffset}–${lastOffset}`
+            : `contiguous, ${kind}`,
         });
         rows.push(formatSlotRow(slots[runEnd - 1], spLabel, pointerSize));
       }
@@ -121,7 +123,9 @@ function renderStackMap(result: StackMapResult): void {
   );
 
   out.section("SUMMARY");
-  out.info(`Controlled slots: ${result.controlledCount}`);
+  out.info(`Controlled slots: ${result.controlledCount} (declared)`);
+  out.info(`Likely controlled slots: ${result.likelyControlledCount} (repeated-byte heuristic)`);
+  out.info(`Pattern-derived slots: ${result.patternCount}`);
   out.info(`Live frames (CALL verified): ${result.liveFrameCount}`);
   out.info(
     `ROP room: ${result.ropRoom} bytes${result.firstLiveRetOffset !== undefined ? ` (before first live RET at ${spLabel}+0x${result.firstLiveRetOffset.toString(16).toUpperCase()})` : " (no live RET found in scan range)"}`,
@@ -178,6 +182,8 @@ function serializeResult(result: StackMapResult): Record<string, unknown> {
     pointerSize: ps,
     slotCount: result.slots.length,
     controlledCount: result.controlledCount,
+    likelyControlledCount: result.likelyControlledCount,
+    patternCount: result.patternCount,
     liveFrameCount: result.liveFrameCount,
     firstLiveRetOffset: result.firstLiveRetOffset,
     ropRoom: result.ropRoom,
@@ -195,6 +201,8 @@ function serializeResult(result: StackMapResult): Record<string, unknown> {
         ? `0x${slot.moduleOffset.toString(16).toUpperCase()}`
         : undefined,
       callSiteVerified: slot.callSiteVerified,
+      evidenceSource: slot.evidenceSource,
+      confidence: slot.confidence,
     })),
   };
 }

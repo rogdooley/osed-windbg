@@ -24,10 +24,19 @@ If you only want to see the built JavaScript do something useful, use this path:
    - `dx @$osed().rop.capabilities()`
 8. Query the loaded corpus:
    - `dx @$osed().rop.query("capability", "LOAD_REGISTER")`
-9. Prove a generated chain one debugger stop at a time:
+9. After loading a corpus with the primitives your target needs, generate and
+   inspect a chain one debugger stop at a time:
    - `dx @$osed().rop.generate("VirtualProtect")`
+   - `dx @$osed().rop.memory_plan()`
+   - `dx @$osed().rop.verify()`
    - `dx @$osed().rop.prove("guided")`
    - issue `g` manually, then run bare `dx @$osed().rop.prove()` at each stop
+
+For crash geometry without a cyclic pattern, publish an explicit marker range
+before mapping the stack:
+
+   - `dx @$osed().find_stack_bytes("43", 200, 4096, "runs")`
+   - `dx @$osed().stackmap(128, 20000)`
 
 That sequence shows the script’s value without requiring any prior setup beyond a live debug target.
 
@@ -60,6 +69,7 @@ That sequence shows the script’s value without requiring any prior setup beyon
 - `dx @$osed().memory(0x0012F800)`
 - `dx @$osed().can_execute(0x0012F800)`
 - `dx @$osed().landing()`
+- `dx @$osed().stackmap()`
 - `dx @$osed().math(0xFFFFFFD6, 32)`
 - `dx @$osed().rop_suggest("essfunc", 50, true, "fast", "semantic")`
 - `dx @$osed().rop.scan("0x1000: pop eax ; ret ;")`
@@ -67,6 +77,7 @@ That sequence shows the script’s value without requiring any prior setup beyon
 - `dx @$osed().rop.capabilities()`
 - `dx @$osed().rop.prove("guided")`
 - `dx @$osed().rop.prove("status")`
+- `dx @$osed().code_caves("essfunc", 100)`
 - `dx @$osed().sc.peb()`
 - `dx @$osed().sc.modules()`
 - `dx @$osed().sc.module_pages("kernel32")`
@@ -88,6 +99,11 @@ That sequence shows the script’s value without requiring any prior setup beyon
 - `dx @$osed().sc.iat_ptr("app.exe", "VirtualAlloc")`
 
 For the full command matrix, see `Documentation/COMMANDS.md`.
+
+For the end-to-end ROP builder workflow and its live validation boundaries, see
+`Documentation/ROP_WORKFLOW.md`. Persist a corpus with
+`rop.corpus.export(...)`; an imported corpus remains inactive until
+`rop.corpus.validate()` succeeds against the current target.
 
 For the normative dependency and evidence rules governing `src/analysis/`, see `Documentation/ANALYSIS_ARCHITECTURE.md`.
 

@@ -1,9 +1,12 @@
 import { getPointerSize, readPointer, tryReadMemory } from "../core/memory";
 import { findModuleByAddress } from "../commands/modules";
 import { generateCyclicPattern, generateMsfPattern, decodeOffsetNeedle } from "../logic/pattern_logic";
+import { controlledRangeForSlot, getControlledStackRanges, type StackEvidenceSource } from "./stack_evidence";
 
 export type SlotClass =
   | "PATTERN"
+  | "CONTROLLED_DATA"
+  | "LIKELY_CONTROLLED_DATA"
   | "RET"
   | "STALE_PTR"
   | "SAVED_EBP"
@@ -21,6 +24,8 @@ export type StackSlot = {
   module?: string;
   moduleOffset?: bigint;
   callSiteVerified?: boolean;
+  evidenceSource?: "pattern" | StackEvidenceSource | "repeated_byte_run";
+  confidence?: "established" | "inferred";
 };
 
 export type StackMapResult = {
@@ -31,6 +36,8 @@ export type StackMapResult = {
   pointerSize: 4 | 8;
   slots: StackSlot[];
   controlledCount: number;
+  likelyControlledCount: number;
+  patternCount: number;
   liveFrameCount: number;
   firstLiveRetOffset?: number;
   ropRoom: number;
@@ -39,6 +46,7 @@ export type StackMapResult = {
 
 const CALL_NEAR_REL32 = 0xe8;
 const CALL_INDIRECT_FF = 0xff;
+export const REPEATED_DATA_MIN_SLOTS = 8;
 
 function isCallInstruction(bytes: Uint8Array): boolean {
   if (bytes.length === 0) return false;
@@ -108,6 +116,8 @@ export function classifySlot(
     slot.classification = "PATTERN";
     slot.patternKind = pattern.kind;
     slot.patternOffset = pattern.offset;
+    slot.evidenceSource = "pattern";
+    slot.confidence = "established";
     slot.detail = `${pattern.kind} offset ${pattern.offset}`;
     return slot;
   }
@@ -136,6 +146,54 @@ export function classifySlot(
   }
 
   return slot;
+}
+
+function isRepeatedByteValue(value: bigint, pointerSize: 4 | 8): boolean {
+  const byte = value & BigInt(0xff);
+  for (let shift = 8; shift < pointerSize * 8; shift += 8) {
+    if (((value >> BigInt(shift)) & BigInt(0xff)) !== byte) return false;
+  }
+  return true;
+}
+
+function applyControlEvidence(slots: StackSlot[], pointerSize: 4 | 8): void {
+  const declaredRanges = getControlledStackRanges();
+  for (const slot of slots) {
+    if (slot.classification !== "DATA") continue;
+    const range = controlledRangeForSlot(slot.address, pointerSize, declaredRanges);
+    if (!range) continue;
+    slot.classification = "CONTROLLED_DATA";
+    slot.evidenceSource = range.source;
+    slot.confidence = "established";
+    slot.detail = range.detail;
+  }
+
+  for (let start = 0; start < slots.length;) {
+    const first = slots[start];
+    if (first.classification !== "DATA" || !isRepeatedByteValue(first.value, pointerSize)) {
+      start += 1;
+      continue;
+    }
+    let end = start + 1;
+    while (
+      end < slots.length
+      && slots[end].classification === "DATA"
+      && slots[end].value === first.value
+      && isRepeatedByteValue(slots[end].value, pointerSize)
+    ) {
+      end += 1;
+    }
+    if (end - start >= REPEATED_DATA_MIN_SLOTS) {
+      const word = pointerSize === 4 ? "DWORD" : "QWORD";
+      for (let index = start; index < end; index += 1) {
+        slots[index].classification = "LIKELY_CONTROLLED_DATA";
+        slots[index].evidenceSource = "repeated_byte_run";
+        slots[index].confidence = "inferred";
+        slots[index].detail = `repeated ${word} run; ${end - start} slots; threshold=${REPEATED_DATA_MIN_SLOTS}`;
+      }
+    }
+    start = end;
+  }
 }
 
 export function mapStack(
@@ -169,9 +227,13 @@ export function mapStack(
     slots.push(classifySlot(i * slotSize, slotAddr, value, pointerSize, sp, stackEnd, haystacks));
   }
 
+  applyControlEvidence(slots, pointerSize);
+
   const controlledCount = slots.filter(
-    (s) => s.classification === "PATTERN",
+    (s) => s.classification === "CONTROLLED_DATA",
   ).length;
+  const likelyControlledCount = slots.filter((s) => s.classification === "LIKELY_CONTROLLED_DATA").length;
+  const patternCount = slots.filter((s) => s.classification === "PATTERN").length;
   const liveFrames = slots.filter(
     (s) => s.classification === "RET" && s.callSiteVerified,
   );
@@ -209,6 +271,8 @@ export function mapStack(
     pointerSize,
     slots,
     controlledCount,
+    likelyControlledCount,
+    patternCount,
     liveFrameCount,
     firstLiveRetOffset,
     ropRoom,
