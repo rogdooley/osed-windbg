@@ -15,7 +15,7 @@ including development before this project moved out of `OSED-Toolkit`.
 
 - WinDbg Preview (WinDbgX) with DbgModel/JavaScript support
 - x86 target for the full classic OSED workflow.
-- x64 target for memory/landing evidence, PE/import/export helpers, math, triage context, `JMP/CALL RSP`, and x64 stack-pivot scanning.
+- x64 target for memory/landing evidence, PE/import/export helpers, math, triage context, `JMP/CALL RSP`, x64 stack-pivot scanning, and semantic ROP synthesis: REX-aware gadget discovery, 64-bit value construction, Microsoft `__fastcall` call-frame synthesis (RCX/RDX/R8/R9 + 32-byte shadow space + 16-byte alignment), and an arch-aware chain verifier with `<Q` QWORD Python output.
 
 ---
 
@@ -436,7 +436,7 @@ TypeScript source is in `src/`. The build produces a single self-contained JS fi
 
 ## Notes
 
-- Classic SEH, PPR, format-string offset mapping, PUSHAD ROP templates, and semantic ROP scoring remain x86-oriented.
-- x64 support is evidence-first: register naming, pointer formatting, memory permissions, landing analysis, `JMP/CALL RSP`, and RSP pivot byte-pattern scans. The semantic ROP backend is still x86-only; x64 `rop_suggest(..., "semantic")` falls back to the x64 byte-pattern scanner with a warning.
+- Classic SEH, PPR, format-string offset mapping, and PUSHAD ROP templates remain x86-oriented, as do the write-what-where frame techniques (`rop.frame_write`, `rop.slot_call`) and multi-register packing (`rop.setup`).
+- x64 support now spans both evidence and semantic ROP synthesis. Evidence-first: register naming, pointer formatting, memory permissions, landing analysis, `JMP/CALL RSP`, and RSP pivot byte-pattern scans. Semantic: REX-aware gadget discovery (`rop.scan`), width-correct 64-bit value construction (`rop.construct` / `rop.equiv`), Microsoft `__fastcall` call-frame synthesis (`rop.plan` → `rop.synthesize`: RCX/RDX/R8/R9 + 32-byte shadow space + 16-byte alignment, args 5+ on the stack), and an arch-aware chain verifier (`rop.verify`, 8-byte QWORD slots, `<Q`-packed Python). The older pattern-based `rop_suggest(..., "semantic")` engine still models the matched sequences with the x86 register model.
 - The `encode` command supports payloads up to 65535 bytes. The XOR decoder stub is 21 bytes (≤255-byte payload) or 23 bytes (256–65535 bytes); fixed bytes in the stub are checked against the badchar list.
 - `fmt.offset` reads TEB `NtTib.StackBase`/`StackLimit` for stack pointer classification; it requires an x86 target broken in at the format call site.

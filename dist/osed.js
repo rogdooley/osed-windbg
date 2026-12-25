@@ -4393,11 +4393,11 @@ var osed_bundle = (() => {
     return pointerSize === 8 ? "<Q" : "<I";
   }
   function formatChainPython(plan, pointerSize = 4) {
-    var _a;
+    var _a, _b;
     const fmt = packFormat(pointerSize);
     const lines = ["from struct import pack", 'rop = b""'];
     for (const step of plan.steps) {
-      const word = step.kind === "gadget" ? hexWord(step.address, pointerSize) : (_a = step.placeholder) != null ? _a : hexWord(step.value, pointerSize);
+      const word = step.kind === "gadget" ? hexWord(step.address, pointerSize) : (_b = step.placeholder) != null ? _b : hexWord((_a = step.valueBig) != null ? _a : step.value, pointerSize);
       lines.push(`rop += pack("${fmt}", ${word})  # ${step.comment}`);
     }
     return lines;
@@ -4418,7 +4418,7 @@ var osed_bundle = (() => {
     return lines;
   }
   function formatSynthesisPython(synth, pointerSize = 4) {
-    var _a;
+    var _a, _b;
     const lines = [
       `# Stack layout for plan ${synth.planId}: ${synth.strategy} / ${synth.shape}`,
       `# Entry path: ${synth.entryPath}`,
@@ -4435,7 +4435,7 @@ var osed_bundle = (() => {
     lines.push('payload = b""');
     const fmt = packFormat(pointerSize);
     for (const slot of synth.slots) {
-      const word = slot.step.kind === "gadget" ? hexWord(slot.step.address, pointerSize) : (_a = slot.step.placeholder) != null ? _a : hexWord(slot.step.value, pointerSize);
+      const word = slot.step.kind === "gadget" ? hexWord(slot.step.address, pointerSize) : (_b = slot.step.placeholder) != null ? _b : hexWord((_a = slot.step.valueBig) != null ? _a : slot.step.value, pointerSize);
       const offsetLabel = slot.offset < 0 ? `${slot.offset}` : `+${slot.offset}`;
       lines.push(`payload += pack("${fmt}", ${word})  # [${offsetLabel}] ${slot.role}: ${slot.step.comment}`);
     }
@@ -4739,7 +4739,21 @@ var osed_bundle = (() => {
   }
 
   // src/rop/value_solver.ts
+  var MASK32 = BigInt(4294967295);
+  function widthMask(width) {
+    return width === 8 ? (BigInt(1) << BigInt(64)) - BigInt(1) : MASK32;
+  }
+  function toWidth(value, width) {
+    return value & widthMask(width);
+  }
+  function toBig(value) {
+    return typeof value === "bigint" ? value : BigInt(Math.trunc(value));
+  }
   var SCRATCH_CANDIDATES = ["eax", "ecx", "edx", "ebx", "esi", "edi"];
+  var SCRATCH_CANDIDATES_X64 = ["rax", "rcx", "rdx", "rbx", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+  function scratchCandidates(width) {
+    return width === 8 ? SCRATCH_CANDIDATES_X64 : SCRATCH_CANDIDATES;
+  }
   var SUBREGISTER_PARENT = {
     ax: "eax",
     al: "eax",
@@ -4767,6 +4781,24 @@ var osed_bundle = (() => {
     "edi",
     "ebp",
     "esp",
+    // x64 full registers are valid identities too (their 32/16/8-bit sub-register
+    // forms are not mapped here because the recipes operate on full registers).
+    "rax",
+    "rbx",
+    "rcx",
+    "rdx",
+    "rsi",
+    "rdi",
+    "rbp",
+    "rsp",
+    "r8",
+    "r9",
+    "r10",
+    "r11",
+    "r12",
+    "r13",
+    "r14",
+    "r15",
     ...Object.keys(SUBREGISTER_PARENT)
   ]);
   var WRITE_DEST_MNEMONICS = /* @__PURE__ */ new Set([
@@ -4937,11 +4969,12 @@ var osed_bundle = (() => {
     }
     return [...set];
   }
-  function isBadcharFree(value, badchars) {
+  function isBadcharFree(value, badchars, width) {
     if (badchars.size === 0) return true;
-    const w = value >>> 0;
-    for (let i = 0; i < 4; i++) {
-      if (badchars.has(w >>> i * 8 & 255)) return false;
+    const v = toWidth(value, width);
+    const byteMask = BigInt(255);
+    for (let i = 0; i < width; i++) {
+      if (badchars.has(Number(v >> BigInt(i * 8) & byteMask))) return false;
     }
     return true;
   }
@@ -4968,8 +5001,10 @@ var osed_bundle = (() => {
   function gadgetStep(sel, comment) {
     return { kind: "gadget", address: firstKnownAddress(sel.gadget), comment };
   }
-  function valueStep(value, comment) {
-    return { kind: "value", value: value >>> 0, comment };
+  function valueStep(value, comment, width) {
+    const v = toWidth(value, width);
+    const low = Number(v & MASK32);
+    return width === 8 ? { kind: "value", value: low, valueBig: v, comment } : { kind: "value", value: low, comment };
   }
   function extraPopSteps(gadget) {
     return gadgetEffects(gadget).fillers;
@@ -5028,95 +5063,101 @@ var osed_bundle = (() => {
     steps.push(...retImmPadding(sel.retImm));
     return steps;
   }
-  function findTwoValueDecomposition(target, badchars, mode) {
-    const t = target >>> 0;
-    const probes = [
-      16843009,
-      33686018,
-      50529027,
-      67372036,
-      84215045,
-      101058054,
-      117901063,
-      134744072,
-      151587081,
-      185273099,
-      202116108,
-      235802126,
-      252645135,
-      269488144,
-      286331153,
-      538976288,
-      808464432,
-      1077952576,
-      1347440720,
-      2139062143,
-      2155905152,
-      4278124286,
-      305419896,
-      1431655765,
-      2863311530
+  function repeatByte(byte, width) {
+    let v = BigInt(0);
+    for (let i = 0; i < width; i++) v |= BigInt(byte) << BigInt(i * 8);
+    return v;
+  }
+  function findTwoValueDecomposition(target, badchars, mode, width) {
+    const mask = widthMask(width);
+    const t = target & mask;
+    const headBytes = [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      11,
+      12,
+      14,
+      15,
+      16,
+      17,
+      32,
+      48,
+      64,
+      80,
+      127,
+      128,
+      254
     ];
+    const probes = headBytes.map((byte) => repeatByte(byte, width));
+    if (width === 4) probes.push(BigInt(305419896));
+    probes.push(repeatByte(85, width), repeatByte(170, width));
     for (const a of probes) {
-      if (!isBadcharFree(a, badchars)) continue;
-      const b = mode === "add" ? t - a >>> 0 : a - t >>> 0;
-      if (isBadcharFree(b, badchars)) return { a, b };
+      if (!isBadcharFree(a, badchars, width)) continue;
+      const b = (mode === "add" ? t - a : a - t) & mask;
+      if (isBadcharFree(b, badchars, width)) return { a, b };
     }
     for (let ab0 = 1; ab0 < 256; ab0++) {
       if (badchars.has(ab0)) continue;
-      const a = ab0 | ab0 << 8 | ab0 << 16 | ab0 << 24;
-      const b = mode === "add" ? t - a >>> 0 : a - t >>> 0;
-      if (isBadcharFree(b, badchars)) return { a, b };
+      const a = repeatByte(ab0, width);
+      const b = (mode === "add" ? t - a : a - t) & mask;
+      if (isBadcharFree(b, badchars, width)) return { a, b };
     }
     return void 0;
   }
-  function valueComment2(reg, value) {
-    return `${reg} = ${hex32(value >>> 0)}`;
+  function valueComment2(reg, value, width) {
+    return `${reg} = ${hexWord(value, width)}`;
   }
-  function tryDirect(index, reg, value, badchars, preserve) {
-    if (!isBadcharFree(value, badchars)) return void 0;
+  function tryDirect(index, reg, value, badchars, preserve, width) {
+    if (!isBadcharFree(value, badchars, width)) return void 0;
     const pop = findPopGadget(index, reg, preserve);
     if (!pop) return void 0;
     const steps = [
       ...emitGadgetWithSideEffects(pop, `pop ${reg}`)
     ];
-    steps.splice(1, 0, valueStep(value, valueComment2(reg, value)));
-    return { steps, recipe: "direct", stackBytes: steps.length * 4, clobbers: collectClobbers(reg, [pop.gadget]) };
+    steps.splice(1, 0, valueStep(value, valueComment2(reg, value, width), width));
+    return { steps, recipe: "direct", stackBytes: steps.length * width, clobbers: collectClobbers(reg, [pop.gadget]) };
   }
-  function tryNegate(index, reg, value, badchars, preserve) {
-    const negValue = -value >>> 0;
-    if (!isBadcharFree(negValue, badchars)) return void 0;
+  function tryNegate(index, reg, value, badchars, preserve, width) {
+    const negValue = toWidth(-value, width);
+    if (!isBadcharFree(negValue, badchars, width)) return void 0;
     const pop = findPopGadget(index, reg, preserve);
     const neg = findUnaryGadget(index, "REGISTER_NEGATE", reg, preserve);
     if (!pop || !neg) return void 0;
     const steps = [
       ...emitGadgetWithSideEffects(pop, `pop ${reg}`)
     ];
-    steps.splice(1, 0, valueStep(negValue, `${reg} = neg(${hex32(value >>> 0)}) = ${hex32(negValue)}`));
-    steps.push(...emitGadgetWithSideEffects(neg, `neg ${reg} -> ${hex32(value >>> 0)}`));
-    return { steps, recipe: "negate", stackBytes: steps.length * 4, clobbers: collectClobbers(reg, [pop.gadget, neg.gadget]) };
+    steps.splice(1, 0, valueStep(negValue, `${reg} = neg(${hexWord(value, width)}) = ${hexWord(negValue, width)}`, width));
+    steps.push(...emitGadgetWithSideEffects(neg, `neg ${reg} -> ${hexWord(value, width)}`));
+    return { steps, recipe: "negate", stackBytes: steps.length * width, clobbers: collectClobbers(reg, [pop.gadget, neg.gadget]) };
   }
-  function tryComplement(index, reg, value, badchars, preserve) {
-    const notValue = ~value >>> 0;
-    if (!isBadcharFree(notValue, badchars)) return void 0;
+  function tryComplement(index, reg, value, badchars, preserve, width) {
+    const notValue = toWidth(value, width) ^ widthMask(width);
+    if (!isBadcharFree(notValue, badchars, width)) return void 0;
     const pop = findPopGadget(index, reg, preserve);
     const not = findUnaryGadget(index, "REGISTER_NOT", reg, preserve);
     if (!pop || !not) return void 0;
     const steps = [
       ...emitGadgetWithSideEffects(pop, `pop ${reg}`)
     ];
-    steps.splice(1, 0, valueStep(notValue, `${reg} = not(${hex32(value >>> 0)}) = ${hex32(notValue)}`));
-    steps.push(...emitGadgetWithSideEffects(not, `not ${reg} -> ${hex32(value >>> 0)}`));
-    return { steps, recipe: "complement", stackBytes: steps.length * 4, clobbers: collectClobbers(reg, [pop.gadget, not.gadget]) };
+    steps.splice(1, 0, valueStep(notValue, `${reg} = not(${hexWord(value, width)}) = ${hexWord(notValue, width)}`, width));
+    steps.push(...emitGadgetWithSideEffects(not, `not ${reg} -> ${hexWord(value, width)}`));
+    return { steps, recipe: "complement", stackBytes: steps.length * width, clobbers: collectClobbers(reg, [pop.gadget, not.gadget]) };
   }
-  function tryTwoOp(index, reg, value, badchars, preserve, mode) {
-    const decomp = findTwoValueDecomposition(value, badchars, mode);
+  function tryTwoOp(index, reg, value, badchars, preserve, mode, width) {
+    const decomp = findTwoValueDecomposition(value, badchars, mode, width);
     if (!decomp) return void 0;
     const capKind = mode === "add" ? "REGISTER_ADD" : "REGISTER_SUB";
     const pop = findPopGadget(index, reg, preserve);
     if (!pop) return void 0;
     let best;
-    for (const scratch of SCRATCH_CANDIDATES) {
+    for (const scratch of scratchCandidates(width)) {
       if (scratch === reg || preserve.has(scratch)) continue;
       const binGadget = findBinaryGadget(index, capKind, reg, scratch, preserve);
       if (!binGadget) continue;
@@ -5124,29 +5165,29 @@ var osed_bundle = (() => {
       if (!scratchPop) continue;
       const steps = [];
       const popSteps = emitGadgetWithSideEffects(pop, `pop ${reg}`);
-      popSteps.splice(1, 0, valueStep(decomp.a, `${reg} = ${hex32(decomp.a)}`));
+      popSteps.splice(1, 0, valueStep(decomp.a, `${reg} = ${hexWord(decomp.a, width)}`, width));
       steps.push(...popSteps);
       const scratchSteps = emitGadgetWithSideEffects(scratchPop, `pop ${scratch}`);
-      scratchSteps.splice(1, 0, valueStep(decomp.b, `${scratch} = ${hex32(decomp.b)}`));
+      scratchSteps.splice(1, 0, valueStep(decomp.b, `${scratch} = ${hexWord(decomp.b, width)}`, width));
       steps.push(...scratchSteps);
       const op4 = mode === "add" ? "add" : "sub";
-      steps.push(...emitGadgetWithSideEffects(binGadget, `${op4} ${reg}, ${scratch} -> ${hex32(value >>> 0)}`));
+      steps.push(...emitGadgetWithSideEffects(binGadget, `${op4} ${reg}, ${scratch} -> ${hexWord(value, width)}`));
       const recipe = {
         steps,
         recipe: mode === "add" ? "two-add" : "two-sub",
         scratchRegister: scratch,
-        stackBytes: steps.length * 4,
+        stackBytes: steps.length * width,
         clobbers: collectClobbers(reg, [pop.gadget, scratchPop.gadget, binGadget.gadget], scratch)
       };
       if (!best || recipe.stackBytes < best.stackBytes) best = recipe;
     }
     return best;
   }
-  function tryZeroAdd(index, reg, value, badchars, preserve) {
-    if (!isBadcharFree(value, badchars)) return void 0;
+  function tryZeroAdd(index, reg, value, badchars, preserve, width) {
+    if (!isBadcharFree(value, badchars, width)) return void 0;
     const zero = findZeroGadget(index, reg, preserve);
     if (!zero) return void 0;
-    for (const scratch of SCRATCH_CANDIDATES) {
+    for (const scratch of scratchCandidates(width)) {
       if (scratch === reg || preserve.has(scratch)) continue;
       const addGadget = findBinaryGadget(index, "REGISTER_ADD", reg, scratch, preserve);
       if (!addGadget) continue;
@@ -5155,25 +5196,25 @@ var osed_bundle = (() => {
       const steps = [];
       steps.push(...emitGadgetWithSideEffects(zero, `xor ${reg}, ${reg}`));
       const scratchSteps = emitGadgetWithSideEffects(scratchPop, `pop ${scratch}`);
-      scratchSteps.splice(1, 0, valueStep(value, `${scratch} = ${hex32(value >>> 0)}`));
+      scratchSteps.splice(1, 0, valueStep(value, `${scratch} = ${hexWord(value, width)}`, width));
       steps.push(...scratchSteps);
-      steps.push(...emitGadgetWithSideEffects(addGadget, `add ${reg}, ${scratch} -> ${hex32(value >>> 0)}`));
+      steps.push(...emitGadgetWithSideEffects(addGadget, `add ${reg}, ${scratch} -> ${hexWord(value, width)}`));
       return {
         steps,
         recipe: "zero-add",
         scratchRegister: scratch,
-        stackBytes: steps.length * 4,
+        stackBytes: steps.length * width,
         clobbers: collectClobbers(reg, [zero.gadget, scratchPop.gadget, addGadget.gadget], scratch)
       };
     }
     return void 0;
   }
-  function tryZeroSubNeg(index, reg, value, badchars, preserve) {
-    if (!isBadcharFree(value, badchars)) return void 0;
+  function tryZeroSubNeg(index, reg, value, badchars, preserve, width) {
+    if (!isBadcharFree(value, badchars, width)) return void 0;
     const zero = findZeroGadget(index, reg, preserve);
     const neg = findUnaryGadget(index, "REGISTER_NEGATE", reg, preserve);
     if (!zero || !neg) return void 0;
-    for (const scratch of SCRATCH_CANDIDATES) {
+    for (const scratch of scratchCandidates(width)) {
       if (scratch === reg || preserve.has(scratch)) continue;
       const subGadget = findBinaryGadget(index, "REGISTER_SUB", reg, scratch, preserve);
       if (!subGadget) continue;
@@ -5182,38 +5223,38 @@ var osed_bundle = (() => {
       const steps = [];
       steps.push(...emitGadgetWithSideEffects(zero, `xor ${reg}, ${reg}`));
       const scratchSteps = emitGadgetWithSideEffects(scratchPop, `pop ${scratch}`);
-      scratchSteps.splice(1, 0, valueStep(value, `${scratch} = ${hex32(value >>> 0)}`));
+      scratchSteps.splice(1, 0, valueStep(value, `${scratch} = ${hexWord(value, width)}`, width));
       steps.push(...scratchSteps);
-      steps.push(...emitGadgetWithSideEffects(subGadget, `sub ${reg}, ${scratch} -> neg(${hex32(value >>> 0)})`));
-      steps.push(...emitGadgetWithSideEffects(neg, `neg ${reg} -> ${hex32(value >>> 0)}`));
+      steps.push(...emitGadgetWithSideEffects(subGadget, `sub ${reg}, ${scratch} -> neg(${hexWord(value, width)})`));
+      steps.push(...emitGadgetWithSideEffects(neg, `neg ${reg} -> ${hexWord(value, width)}`));
       return {
         steps,
         recipe: "zero-sub-neg",
         scratchRegister: scratch,
-        stackBytes: steps.length * 4,
+        stackBytes: steps.length * width,
         clobbers: collectClobbers(reg, [zero.gadget, scratchPop.gadget, subGadget.gadget, neg.gadget], scratch)
       };
     }
     return void 0;
   }
-  function solveValue(index, register2, value, badchars, preserveRegisters = [], preferStable) {
+  function solveValue(index, register2, value, badchars, preserveRegisters = [], preferStable, pointerSize = 4) {
     var _a, _b, _c, _d, _e, _f;
     const reg = register2.trim().toLowerCase();
-    const v = value >>> 0;
+    const v = toWidth(toBig(value), pointerSize);
     const bc = new Set(badchars.map((b) => b & 255));
     const preserve = new Set(preserveRegisters.map((r) => r.trim().toLowerCase()));
     preserve.delete(reg);
     const prevHint = getStableAddressHint();
     setStableAddressHint(preferStable != null ? preferStable : prevHint);
     try {
-      return (_f = (_e = (_d = (_c = (_b = (_a = tryDirect(index, reg, v, bc, preserve)) != null ? _a : tryNegate(index, reg, v, bc, preserve)) != null ? _b : tryComplement(index, reg, v, bc, preserve)) != null ? _c : tryTwoOp(index, reg, v, bc, preserve, "add")) != null ? _d : tryTwoOp(index, reg, v, bc, preserve, "sub")) != null ? _e : tryZeroAdd(index, reg, v, bc, preserve)) != null ? _f : tryZeroSubNeg(index, reg, v, bc, preserve);
+      return (_f = (_e = (_d = (_c = (_b = (_a = tryDirect(index, reg, v, bc, preserve, pointerSize)) != null ? _a : tryNegate(index, reg, v, bc, preserve, pointerSize)) != null ? _b : tryComplement(index, reg, v, bc, preserve, pointerSize)) != null ? _c : tryTwoOp(index, reg, v, bc, preserve, "add", pointerSize)) != null ? _d : tryTwoOp(index, reg, v, bc, preserve, "sub", pointerSize)) != null ? _e : tryZeroAdd(index, reg, v, bc, preserve, pointerSize)) != null ? _f : tryZeroSubNeg(index, reg, v, bc, preserve, pointerSize);
     } finally {
       setStableAddressHint(prevHint);
     }
   }
-  function solveAllRecipes(index, register2, value, badchars, preserveRegisters = [], preferStable) {
+  function solveAllRecipes(index, register2, value, badchars, preserveRegisters = [], preferStable, pointerSize = 4) {
     const reg = register2.trim().toLowerCase();
-    const v = value >>> 0;
+    const v = toWidth(toBig(value), pointerSize);
     const bc = new Set(badchars.map((b) => b & 255));
     const preserve = new Set(preserveRegisters.map((r) => r.trim().toLowerCase()));
     preserve.delete(reg);
@@ -5224,13 +5265,13 @@ var osed_bundle = (() => {
       const tryPush = (r) => {
         if (r) recipes.push(r);
       };
-      tryPush(tryDirect(index, reg, v, bc, preserve));
-      tryPush(tryNegate(index, reg, v, bc, preserve));
-      tryPush(tryComplement(index, reg, v, bc, preserve));
-      tryPush(tryTwoOp(index, reg, v, bc, preserve, "add"));
-      tryPush(tryTwoOp(index, reg, v, bc, preserve, "sub"));
-      tryPush(tryZeroAdd(index, reg, v, bc, preserve));
-      tryPush(tryZeroSubNeg(index, reg, v, bc, preserve));
+      tryPush(tryDirect(index, reg, v, bc, preserve, pointerSize));
+      tryPush(tryNegate(index, reg, v, bc, preserve, pointerSize));
+      tryPush(tryComplement(index, reg, v, bc, preserve, pointerSize));
+      tryPush(tryTwoOp(index, reg, v, bc, preserve, "add", pointerSize));
+      tryPush(tryTwoOp(index, reg, v, bc, preserve, "sub", pointerSize));
+      tryPush(tryZeroAdd(index, reg, v, bc, preserve, pointerSize));
+      tryPush(tryZeroSubNeg(index, reg, v, bc, preserve, pointerSize));
       recipes.sort((a, b) => a.stackBytes - b.stackBytes);
       return recipes;
     } finally {
@@ -7202,32 +7243,36 @@ var osed_bundle = (() => {
   }
 
   // src/rop/chain_verifier.ts
-  function hex323(v) {
-    return `0x${(v >>> 0).toString(16).toUpperCase().padStart(8, "0")}`;
+  function hexW(v, ps) {
+    return hexWord(v, ps);
   }
-  function dwordBytes(value) {
-    const v = value >>> 0;
-    return [v & 255, v >>> 8 & 255, v >>> 16 & 255, v >>> 24 & 255];
+  function wordBytes(value, ps) {
+    const byteMask = BigInt(255);
+    const out = [];
+    for (let i = 0; i < ps; i++) out.push(Number(value >> BigInt(i * 8) & byteMask));
+    return out;
   }
-  function resolveStepDword(step) {
-    if (step.kind === "gadget" && step.address !== void 0) return Number(step.address) >>> 0;
-    if (step.value !== void 0) return step.value >>> 0;
+  function resolveStepWord(step) {
+    if (step.kind === "gadget" && step.address !== void 0) return step.address;
+    if (step.valueBig !== void 0) return step.valueBig;
+    if (step.value !== void 0) return BigInt(step.value >>> 0);
     return void 0;
   }
-  function stepDwordHex(step) {
-    const v = resolveStepDword(step);
-    return v !== void 0 ? hex323(v) : "????????";
+  function stepWordHex(step, ps) {
+    const v = resolveStepWord(step);
+    return v !== void 0 ? hexW(v, ps) : ps === 8 ? "????????????????" : "????????";
   }
   function analyzeStatic(input) {
-    var _a, _b;
+    var _a, _b, _c;
     const { steps, badchars } = input;
+    const ps = (_a = input.pointerSize) != null ? _a : 4;
     const badSet = new Set(badchars.map((b) => b & 255));
     const hits = [];
     const unresolved = [];
     const assumptions = [];
     for (let i = 0; i < steps.length; i++) {
       const step = steps[i];
-      const byteOffset = i * 4;
+      const byteOffset = i * ps;
       if (step.placeholder) {
         unresolved.push({
           stepIndex: i,
@@ -7237,30 +7282,30 @@ var osed_bundle = (() => {
         });
         continue;
       }
-      const dword = resolveStepDword(step);
-      if (dword === void 0) continue;
+      const word = resolveStepWord(step);
+      if (word === void 0) continue;
       if (badSet.size > 0) {
-        const bytes = dwordBytes(dword);
-        for (let pos = 0; pos < 4; pos++) {
+        const bytes = wordBytes(word, ps);
+        for (let pos = 0; pos < ps; pos++) {
           if (badSet.has(bytes[pos])) {
             hits.push({
               stepIndex: i,
               byteOffset: byteOffset + pos,
               byte: bytes[pos],
               bytePosition: pos,
-              dwordHex: hex323(dword),
+              dwordHex: hexW(word, ps),
               comment: step.comment
             });
           }
         }
       }
     }
-    const totalBytes = steps.length * 4;
-    const aligned = totalBytes % 4 === 0;
+    const totalBytes = steps.length * ps;
+    const aligned = totalBytes % ps === 0;
     let frameCheck;
     if (input.api || input.expectedArgCount !== void 0) {
-      const apiName = (_a = input.api) != null ? _a : "";
-      const knownArgCount = (_b = input.expectedArgCount) != null ? _b : STDCALL_ARG_COUNT[apiName];
+      const apiName = (_b = input.api) != null ? _b : "";
+      const knownArgCount = (_c = input.expectedArgCount) != null ? _c : STDCALL_ARG_COUNT[apiName];
       if (knownArgCount === void 0) {
         frameCheck = {
           api: apiName,
@@ -7346,10 +7391,23 @@ var osed_bundle = (() => {
     return __spreadValues({}, regs);
   }
   var X86_REGS = ["eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp"];
-  function simulateGadget(gadget, regs, steps, currentIndex) {
+  var X64_REGS = ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+  function regsFor(ps) {
+    return ps === 8 ? X64_REGS : X86_REGS;
+  }
+  function derefRegex(ps) {
+    return ps === 8 ? /\[(r[a-z0-9]{1,3})\]/ : /\[(e[a-z]{2})\]/;
+  }
+  function regWriteRegex(ps) {
+    return ps === 8 ? /^(r[a-z0-9]{1,3}) ←/ : /^(e[a-z]{2}) ←/;
+  }
+  function simulateGadget(gadget, regs, steps, currentIndex, ps) {
     var _a, _b, _c, _d, _e, _f, _g, _h, _i;
     const sideEffects = [];
     const popTargets = [];
+    const REGS2 = regsFor(ps);
+    const mask = ps === 8 ? (BigInt(1) << BigInt(64)) - BigInt(1) : BigInt(4294967295);
+    const isConcrete = (s) => !!s && /^0x[0-9a-f]+$/i.test(s);
     let consumed = 0;
     for (const instr of gadget.instructions) {
       const m = instr.mnemonic.toLowerCase();
@@ -7359,13 +7417,13 @@ var osed_bundle = (() => {
       }
       if (m === "pop") {
         const reg = ops[0];
-        if (reg && X86_REGS.includes(reg)) {
+        if (reg && REGS2.includes(reg)) {
           consumed++;
           const targetIdx = currentIndex + consumed;
           if (targetIdx < steps.length) {
             const targetStep = steps[targetIdx];
-            const val = resolveStepDword(targetStep);
-            regs[reg] = val !== void 0 ? hex323(val) : (_a = targetStep.placeholder) != null ? _a : "?";
+            const val = resolveStepWord(targetStep);
+            regs[reg] = val !== void 0 ? hexW(val, ps) : (_a = targetStep.placeholder) != null ? _a : "?";
             popTargets.push({ reg, stepIndex: targetIdx });
           } else {
             regs[reg] = "? (past end of chain)";
@@ -7374,7 +7432,7 @@ var osed_bundle = (() => {
         }
       } else if (m === "xchg") {
         const [a, b] = ops;
-        if (a && b && X86_REGS.includes(a) && X86_REGS.includes(b)) {
+        if (a && b && REGS2.includes(a) && REGS2.includes(b)) {
           const tmp = (_b = regs[a]) != null ? _b : "?";
           regs[a] = (_c = regs[b]) != null ? _c : "?";
           regs[b] = tmp;
@@ -7384,11 +7442,11 @@ var osed_bundle = (() => {
         const dst = ops[0];
         const src = ops[1];
         if (dst && src) {
-          if (X86_REGS.includes(dst) && X86_REGS.includes(src)) {
+          if (REGS2.includes(dst) && REGS2.includes(src)) {
             regs[dst] = (_d = regs[src]) != null ? _d : "?";
             sideEffects.push(`${dst} \u2190 ${src} (${(_e = regs[src]) != null ? _e : "?"})`);
-          } else if (X86_REGS.includes(dst)) {
-            const match = /\[(e[a-z]{2})\]/.exec(src);
+          } else if (REGS2.includes(dst)) {
+            const match = derefRegex(ps).exec(src);
             if (match) {
               const ptrReg = match[1];
               regs[dst] = `*[${(_f = regs[ptrReg]) != null ? _f : ptrReg}]`;
@@ -7397,21 +7455,21 @@ var osed_bundle = (() => {
               regs[dst] = "?";
             }
           } else {
-            const dstMatch = /\[(e[a-z]{2})\]/.exec(dst);
-            if (dstMatch && X86_REGS.includes(src)) {
+            const dstMatch = derefRegex(ps).exec(dst);
+            if (dstMatch && REGS2.includes(src)) {
               sideEffects.push(`*[${dstMatch[1]}] \u2190 ${src} (${(_g = regs[src]) != null ? _g : "?"})`);
             }
           }
         }
       } else if (m === "add" || m === "sub") {
         const reg = ops[0];
-        if (reg && X86_REGS.includes(reg)) {
+        if (reg && REGS2.includes(reg)) {
           const immMatch = /^(?:0x)?([0-9a-f]+)$/i.exec((_h = ops[1]) != null ? _h : "");
-          if (immMatch && regs[reg] && /^0x[0-9A-F]+$/i.test(regs[reg])) {
-            const current = parseInt(regs[reg].replace(/^0x/i, ""), 16) >>> 0;
-            const imm = parseInt(immMatch[1], 16) >>> 0;
-            const result3 = m === "add" ? current + imm >>> 0 : current - imm >>> 0;
-            regs[reg] = hex323(result3);
+          if (immMatch && isConcrete(regs[reg])) {
+            const current = BigInt(regs[reg]) & mask;
+            const imm = BigInt(`0x${immMatch[1]}`) & mask;
+            const result3 = (m === "add" ? current + imm : current - imm) & mask;
+            regs[reg] = hexW(result3, ps);
           } else {
             regs[reg] = "?";
           }
@@ -7419,24 +7477,24 @@ var osed_bundle = (() => {
         }
       } else if (m === "xor") {
         const [a, b] = ops;
-        if (a === b && X86_REGS.includes(a)) {
-          regs[a] = hex323(0);
+        if (a === b && REGS2.includes(a)) {
+          regs[a] = hexW(BigInt(0), ps);
           sideEffects.push(`${a} \u2190 0 (xor self)`);
-        } else if (a && X86_REGS.includes(a)) {
+        } else if (a && REGS2.includes(a)) {
           regs[a] = "?";
           sideEffects.push(`xor ${a}, ${b} (clobber)`);
         }
       } else if (m === "neg" || m === "not" || m === "inc" || m === "dec") {
         const reg = ops[0];
-        if (reg && X86_REGS.includes(reg)) {
-          if (regs[reg] && /^0x[0-9A-F]+$/i.test(regs[reg])) {
-            const v = parseInt(regs[reg].replace(/^0x/i, ""), 16) >>> 0;
+        if (reg && REGS2.includes(reg)) {
+          if (isConcrete(regs[reg])) {
+            const v = BigInt(regs[reg]) & mask;
             let result3;
-            if (m === "neg") result3 = -v >>> 0;
-            else if (m === "not") result3 = ~v >>> 0;
-            else if (m === "inc") result3 = v + 1 >>> 0;
-            else result3 = v - 1 >>> 0;
-            regs[reg] = hex323(result3);
+            if (m === "neg") result3 = -v & mask;
+            else if (m === "not") result3 = v ^ mask;
+            else if (m === "inc") result3 = v + BigInt(1) & mask;
+            else result3 = v - BigInt(1) & mask;
+            regs[reg] = hexW(result3, ps);
           } else {
             regs[reg] = "?";
           }
@@ -7446,12 +7504,12 @@ var osed_bundle = (() => {
         sideEffects.push(`jmp ${ops[0]} (dispatch)`);
         break;
       } else if (m === "push") {
-        if (ops[0] && X86_REGS.includes(ops[0])) {
+        if (ops[0] && REGS2.includes(ops[0])) {
           sideEffects.push(`push ${ops[0]} (${(_i = regs[ops[0]]) != null ? _i : "?"})`);
         }
       } else if (m === "nop" || m === "int3") {
       } else {
-        if (ops[0] && X86_REGS.includes(ops[0])) {
+        if (ops[0] && REGS2.includes(ops[0])) {
           sideEffects.push(`${instr.originalText} (may clobber ${ops[0]})`);
         }
       }
@@ -7459,8 +7517,9 @@ var osed_bundle = (() => {
     return { consumed, sideEffects, popTargets };
   }
   function analyzeRuntime(input) {
-    var _a, _b;
+    var _a, _b, _c;
     const { steps, corpus } = input;
+    const ps = (_a = input.pointerSize) != null ? _a : 4;
     if (!corpus) {
       return {
         available: false,
@@ -7473,7 +7532,7 @@ var osed_bundle = (() => {
       };
     }
     const regs = {};
-    for (const r of X86_REGS) regs[r] = "?";
+    for (const r of regsFor(ps)) regs[r] = "?";
     const trace = [];
     const assumptions = [];
     const semanticGaps = [];
@@ -7481,8 +7540,8 @@ var osed_bundle = (() => {
     let i = 0;
     while (i < steps.length) {
       const step = steps[i];
-      const espOffset = i * 4;
-      const dword = stepDwordHex(step);
+      const espOffset = i * ps;
+      const dword = stepWordHex(step, ps);
       if (step.placeholder) {
         trace.push({
           stepIndex: i,
@@ -7515,21 +7574,21 @@ var osed_bundle = (() => {
           i++;
           continue;
         }
-        const { consumed, sideEffects, popTargets } = simulateGadget(gadget, regs, steps, i);
+        const { consumed, sideEffects, popTargets } = simulateGadget(gadget, regs, steps, i, ps);
         const gap = semanticModelGap(gadget);
         if (gap) {
           const scoped = `step ${i} (${dword}): ${gap}`;
           semanticGaps.push(scoped);
         }
         for (const { reg, stepIndex } of popTargets) {
-          const writes2 = (_a = registerWrites.get(reg)) != null ? _a : [];
+          const writes2 = (_b = registerWrites.get(reg)) != null ? _b : [];
           writes2.push(stepIndex);
           registerWrites.set(reg, writes2);
         }
         for (const effect of sideEffects) {
-          const match = /^(e[a-z]{2}) ←/.exec(effect);
+          const match = regWriteRegex(ps).exec(effect);
           if (match) {
-            const writes2 = (_b = registerWrites.get(match[1])) != null ? _b : [];
+            const writes2 = (_c = registerWrites.get(match[1])) != null ? _c : [];
             writes2.push(i);
             registerWrites.set(match[1], writes2);
           }
@@ -7549,8 +7608,8 @@ var osed_bundle = (() => {
           if (opIdx < steps.length) {
             trace.push({
               stepIndex: opIdx,
-              espOffset: opIdx * 4,
-              dwordHex: stepDwordHex(steps[opIdx]),
+              espOffset: opIdx * ps,
+              dwordHex: stepWordHex(steps[opIdx], ps),
               action: `POP operand for: ${step.comment}`,
               kind: "pop-operand",
               registersAfter: cloneRegs(regs),
@@ -7563,14 +7622,14 @@ var osed_bundle = (() => {
         if ((lastInstr == null ? void 0 : lastInstr.mnemonic) === "ret" && lastInstr.operands.length > 0) {
           const retN = parseInt(lastInstr.operands[0].replace(/^0x/i, ""), 16);
           if (retN > 0) {
-            const padCount = Math.floor(retN / 4);
+            const padCount = Math.floor(retN / ps);
             for (let p = 0; p < padCount; p++) {
               const padIdx = i + 1 + consumed + p;
               if (padIdx < steps.length) {
                 trace.push({
                   stepIndex: padIdx,
-                  espOffset: padIdx * 4,
-                  dwordHex: stepDwordHex(steps[padIdx]),
+                  espOffset: padIdx * ps,
+                  dwordHex: stepWordHex(steps[padIdx], ps),
                   action: `PADDING (ret ${retN} skip)`,
                   kind: "padding",
                   registersAfter: cloneRegs(regs),
@@ -7628,15 +7687,19 @@ var osed_bundle = (() => {
       runtime: analyzeRuntime(input)
     };
   }
-  function parseManualChain(input) {
+  function parseManualChain(input, pointerSize = 4) {
     const tokens = input.trim().split(/\s+/).filter((t) => t.length > 0);
+    const hexDigits = pointerSize === 8 ? 16 : 8;
+    const word = pointerSize === 8 ? "QWORD" : "DWORD";
+    const tokenRe = new RegExp(`^[0-9a-fA-F]{1,${hexDigits}}$`);
     return tokens.map((token, i) => {
       const cleaned = token.replace(/^0x/i, "");
-      const value = parseInt(cleaned, 16);
-      if (/^[0-9a-fA-F]{1,8}$/.test(cleaned) && Number.isFinite(value)) {
-        return { kind: "value", value: value >>> 0, comment: `DWORD ${i}` };
+      if (tokenRe.test(cleaned)) {
+        const big = BigInt(`0x${cleaned}`);
+        const low = Number(big & BigInt(4294967295));
+        return pointerSize === 8 ? { kind: "value", value: low, valueBig: big, comment: `${word} ${i}` } : { kind: "value", value: low, comment: `${word} ${i}` };
       }
-      return { kind: "value", placeholder: token, comment: `DWORD ${i} (unresolved)` };
+      return { kind: "value", placeholder: token, comment: `${word} ${i} (unresolved)` };
     });
   }
 
@@ -9345,11 +9408,11 @@ var osed_bundle = (() => {
   }
 
   // src/rop/proof/store.ts
-  function hex324(value) {
+  function hex323(value) {
     return value === void 0 ? void 0 : `0x${BigInt.asUintN(32, value).toString(16).padStart(8, "0")}`;
   }
   function jsonSafe(value) {
-    if (typeof value === "bigint") return hex324(value);
+    if (typeof value === "bigint") return hex323(value);
     if (Array.isArray(value)) return value.map(jsonSafe);
     if (value && typeof value === "object") {
       return Object.fromEntries(Object.entries(value).map(([key2, entry]) => [key2, jsonSafe(entry)]));
@@ -9375,8 +9438,8 @@ var osed_bundle = (() => {
         assertions: observation2.assertions.map((assertion) => ({
           subject: assertion.subject,
           expectedExpression: assertion.expectedExpression,
-          expectedValue: hex324(assertion.expectedValue),
-          observedValue: hex324(assertion.observedValue),
+          expectedValue: hex323(assertion.expectedValue),
+          observedValue: hex323(assertion.observedValue),
           status: assertion.status,
           reason: assertion.reason,
           differenceBytes: assertion.differenceBytes
@@ -10270,7 +10333,7 @@ var osed_bundle = (() => {
       return void 0;
     }
     const value = Number.parseInt(match[1], 16);
-    return Number.isFinite(value) ? value >>> 0 : void 0;
+    return Number.isFinite(value) ? value : void 0;
   }
   function splitInstructionParts(line) {
     const colon = line.indexOf(":");
@@ -11328,7 +11391,7 @@ var osed_bundle = (() => {
     },
     {
       name: "rop.synthesize",
-      description: "Synthesizes a concrete stack layout from a plan and the current exploit state. Uses cached state from triage(); accepts optional overrides.",
+      description: "Synthesizes a concrete stack layout from a plan and the current exploit state. Uses cached state from triage(); accepts optional overrides. Architecture-aware: on an x86 target it builds a stdcall frame; on an x64 target it builds a Microsoft __fastcall frame \u2014 first four integer args in RCX/RDX/R8/R9 (loaded via pop/mov gadgets), a 32-byte shadow (home) space, 16-byte stack alignment at the call, and args 5+ on the stack above the shadow space. Emits 8-byte QWORD slots and <Q-packed Python on x64.",
       usage: "dx @$osed().rop.synthesize(planId)",
       examples: [
         "dx @$osed().rop.synthesize(1)"
@@ -11336,7 +11399,7 @@ var osed_bundle = (() => {
     },
     {
       name: "rop.construct",
-      description: "Builds a badchar-safe ROP recipe that loads a value into a register using pop/arithmetic gadgets. Models each gadget's full side effects: emits filler slots for extra pops and `add esp` skips so the chain stays aligned, reports every register the recipe clobbers (including non-pop writes like `mov eax, ...`), and excludes gadgets whose ESP shift cannot be padded (push, sub esp). Pass a preserve list to exclude gadgets that would overwrite registers you need to keep live (e.g. eax already staged for a stdcall frame).",
+      description: "Builds a badchar-safe ROP recipe that loads a value into a register using pop/arithmetic gadgets. Models each gadget's full side effects: emits filler slots for extra pops and `add esp` skips so the chain stays aligned, reports every register the recipe clobbers (including non-pop writes like `mov eax, ...`), and excludes gadgets whose ESP shift cannot be padded (push, sub esp). Pass a preserve list to exclude gadgets that would overwrite registers you need to keep live (e.g. eax already staged for a stdcall frame). Pointer-width aware: on an x64 target it builds 64-bit values (use register names like rax/rcx, values up to 0xFFFFFFFFFFFFFFFF) with width-correct two's-complement/complement/decomposition arithmetic and emits 8-byte <Q words; on x86 it stays 32-bit.",
       usage: "dx @$osed().rop.construct(register, value, badchars?, preserve?)",
       examples: [
         'dx @$osed().rop.construct("ebx", 0x201, "00 0A 0D")',
@@ -11346,7 +11409,7 @@ var osed_bundle = (() => {
     },
     {
       name: "rop.setup",
-      description: "Packs a whole set of target registers into a clobber-safe load sequence \u2014 the tool for staging a PUSHAD or stdcall frame. Exploits multi-pop gadgets to set several registers per gadget and orders gadgets so none overwrites an already-finalized register; reports honest conflicts when no ordering works. Values must be badchar-free (build tainted values with rop.construct first). Unlike rop.construct, it reasons about all target registers at once.",
+      description: "Packs a whole set of target registers into a clobber-safe load sequence \u2014 the tool for staging a PUSHAD or stdcall frame. Exploits multi-pop gadgets to set several registers per gadget and orders gadgets so none overwrites an already-finalized register; reports honest conflicts when no ordering works. Values must be badchar-free (build tainted values with rop.construct first). Unlike rop.construct, it reasons about all target registers at once. x86 only: multi-register packing uses sub-register parent mapping and PUSHAD/stdcall framing. On an x64 target this command declines \u2014 use rop.synthesize/rop.generate, whose fastcall frame loads RCX/RDX/R8/R9 directly, or rop.construct for a single 64-bit register.",
       usage: 'dx @$osed().rop.setup("reg=value reg=value ...", badchars?)',
       examples: [
         'dx @$osed().rop.setup("edi=0x10001000 ebx=0x40", "00 0A 0D")',
@@ -11390,7 +11453,7 @@ var osed_bundle = (() => {
     },
     {
       name: "rop.verify",
-      description: "Chain verifier. Inspects a generated or manually supplied ROP chain for bad characters, unresolved placeholders, stack consumption, and register side effects. Reports static validity separately from a DWORD-by-DWORD runtime trace with ESP movement and register state. Never modifies the chain \u2014 read-only analysis.",
+      description: "Chain verifier. Inspects a generated or manually supplied ROP chain for bad characters, unresolved placeholders, stack consumption, and register side effects. Reports static validity separately from a word-by-word runtime trace with stack-pointer movement and register state. Never modifies the chain \u2014 read-only analysis. Pointer-width aware: on an x64 target it treats each slot as an 8-byte QWORD, scans all 8 bytes for badchars, does not truncate 64-bit addresses, and traces 64-bit registers (rax..r15); on x86 it stays DWORD-based.",
       usage: "dx @$osed().rop.verify(chain?, badchars?, api?)",
       examples: [
         "dx @$osed().rop.verify()                                          // verify last rop.generate result",
@@ -11425,7 +11488,7 @@ var osed_bundle = (() => {
     },
     {
       name: "rop.equiv",
-      description: "Shows all viable value-construction recipes for loading a value into a register with the current corpus. Sorted by stack cost. Useful for manual chain building or debugging why a value can't be constructed.",
+      description: "Shows all viable value-construction recipes for loading a value into a register with the current corpus. Sorted by stack cost. Useful for manual chain building or debugging why a value can't be constructed. Pointer-width aware: on an x64 target it builds 64-bit values (rax/rcx/... , values up to 0xFFFFFFFFFFFFFFFF) and defaults the register to rax; on x86 it stays 32-bit and defaults to eax.",
       usage: "dx @$osed().rop.equiv(register, value, badchars?, preserve?)",
       examples: [
         'dx @$osed().rop.equiv("eax", 0x40, "00 0A 0D")',
@@ -11772,10 +11835,10 @@ var osed_bundle = (() => {
         value = true ? "1.0.4" : globalThis[key2];
         break;
       case "__OSED_BUILD_TIME__":
-        value = true ? "2026-12-25T21:41:17.804Z" : globalThis[key2];
+        value = true ? "2026-12-25T22:01:06.004Z" : globalThis[key2];
         break;
       case "__OSED_GIT_COMMIT__":
-        value = true ? "43a1b88f0217" : globalThis[key2];
+        value = true ? "e8ea06120e69" : globalThis[key2];
         break;
     }
     return typeof value === "string" && value.length > 0 ? value : fallback;
@@ -18634,7 +18697,10 @@ var osed_bundle = (() => {
       constraints: {
         badchars,
         apiResolution: "either"
-      }
+      },
+      // Drives architecture-aware synthesis: pointerSize 8 routes synthesize() to
+      // the x64 fastcall frame (RCX/RDX/R8/R9 + shadow space).
+      pointerSize: getPointerSize()
     };
   }
   function mergeExploitStateOverrides(base, overrides) {
@@ -19991,7 +20057,8 @@ var osed_bundle = (() => {
             constraints: {
               badchars: [],
               apiResolution: "either"
-            }
+            },
+            pointerSize: getPointerSize()
           };
         }
         cachedExploitState = mergeExploitStateOverrides(cachedExploitState, overrides);
@@ -20106,6 +20173,26 @@ var osed_bundle = (() => {
       }
       return parsed.filter((entry) => Number.isInteger(entry) && entry >= 0 && entry <= 255);
     };
+    const parseWordArg = (raw, pointerSize) => {
+      if (raw === void 0 || raw === null) return void 0;
+      let big;
+      try {
+        if (typeof raw === "bigint") big = raw;
+        else if (typeof raw === "string") {
+          const s = raw.trim();
+          if (s.length === 0) return void 0;
+          big = BigInt(/^-?0x/i.test(s) || /^-?\d+$/.test(s) ? s : `0x${s}`);
+        } else {
+          const n = Number(raw);
+          if (!Number.isFinite(n)) return void 0;
+          big = BigInt(Math.trunc(n));
+        }
+      } catch (e) {
+        return void 0;
+      }
+      if (pointerSize === 8) return BigInt.asUintN(64, big);
+      return Number(BigInt.asUintN(32, big)) >>> 0;
+    };
     const renderFlatFrame = (command2, title, options, plan) => {
       const python = formatChainPython(plan, getPointerSize());
       section(title);
@@ -20202,9 +20289,10 @@ var osed_bundle = (() => {
       }
       const constructStale = staleCorpusGuard("Value Construction", "rop.construct");
       if (constructStale) return constructStale;
+      const pointerSize = getPointerSize();
       const register2 = typeof args[0] === "string" ? args[0].toLowerCase() : void 0;
-      const rawValue = args[1] !== void 0 ? Number(args[1]) : NaN;
-      const value = Number.isFinite(rawValue) ? rawValue >>> 0 : void 0;
+      const value = parseWordArg(args[1], pointerSize);
+      const valueHex = value === void 0 ? "?" : hexWord(value, pointerSize);
       const badchars = Array.isArray(parseHexByteList(args[2])) ? parseHexByteList(args[2]) : [];
       const preserve = parseRegisterList(args[3]);
       if (!register2 || value === void 0) {
@@ -20213,16 +20301,16 @@ var osed_bundle = (() => {
         setResult({ command: "rop.construct", args: { register: register2, value }, success: false, findings: [], warnings: [], errors: ["Missing register or value."] });
         return toDxResult("Value Construction", rows2);
       }
-      const recipe = solveValue(currentRopCorpus, register2, value, badchars, preserve, buildStableAddressPredicate());
+      const recipe = solveValue(currentRopCorpus, register2, value, badchars, preserve, buildStableAddressPredicate(), pointerSize);
       if (!recipe) {
         const preserveNote = preserve.length > 0 ? ` while preserving ${preserve.join(", ")}` : "";
-        const rows2 = [{ Error: `No arithmetic construction found for ${register2} = ${hex32(value)}${preserveNote}` }];
+        const rows2 = [{ Error: `No arithmetic construction found for ${register2} = ${valueHex}${preserveNote}` }];
         renderRows("Value Construction", rows2);
-        setResult({ command: "rop.construct", args: { register: register2, value, badchars, preserve }, success: false, findings: [], warnings: [], errors: [`No recipe found for ${register2} = ${hex32(value)}${preserveNote}`] });
+        setResult({ command: "rop.construct", args: { register: register2, value: valueHex, badchars, preserve }, success: false, findings: [], warnings: [], errors: [`No recipe found for ${register2} = ${valueHex}${preserveNote}`] });
         return toDxResult("Value Construction", rows2);
       }
       recipe.steps = fixRetImmPadding(recipe.steps);
-      section(`Value Construction: ${register2} = ${hex32(value)}`);
+      section(`Value Construction: ${register2} = ${valueHex}`);
       info(`Recipe: ${recipe.recipe} | Stack: ${recipe.stackBytes} bytes${recipe.scratchRegister ? ` | Scratch: ${recipe.scratchRegister}` : ""} | Clobbers: ${recipe.clobbers.join(", ")}`);
       const collateral = recipe.clobbers.filter((r) => r !== register2 && r !== recipe.scratchRegister);
       if (collateral.length > 0) {
@@ -20236,14 +20324,14 @@ var osed_bundle = (() => {
         var _a;
         return {
           Type: step.kind,
-          Value: step.address !== void 0 ? hex32(step.address) : step.value !== void 0 ? hex32(step.value) : (_a = step.placeholder) != null ? _a : "",
+          Value: step.address !== void 0 ? hexWord(step.address, pointerSize) : step.valueBig !== void 0 ? hexWord(step.valueBig, pointerSize) : step.value !== void 0 ? hexWord(step.value, pointerSize) : (_a = step.placeholder) != null ? _a : "",
           Meaning: step.comment
         };
       });
       renderRows("Value Construction", rows);
       setResult({
         command: "rop.construct",
-        args: { register: register2, value, badchars },
+        args: { register: register2, value: valueHex, badchars },
         success: true,
         findings: [{ recipe: recipe.recipe, steps: recipe.steps, scratchRegister: recipe.scratchRegister, stackBytes: recipe.stackBytes, clobbers: recipe.clobbers }],
         warnings: [],
@@ -20263,6 +20351,13 @@ var osed_bundle = (() => {
       }
       const setupStale = staleCorpusGuard("Register Setup", "rop.setup");
       if (setupStale) return setupStale;
+      if (getPointerSize() === 8) {
+        const msg = "rop.setup (multi-register packing) is x86-only. On x64, use rop.generate \u2014 the fastcall synthesizer loads RCX/RDX/R8/R9 and the shadow space directly. For a single 64-bit register, use rop.construct.";
+        const rows2 = [{ Error: msg }];
+        renderRows("Register Setup", rows2);
+        setResult({ command: "rop.setup", args: {}, success: false, findings: [], warnings: [], errors: [msg] });
+        return toDxResult("Register Setup", rows2);
+      }
       const targets = parseRegisterTargets(args[0]);
       const badchars = Array.isArray(parseHexByteList(args[1])) ? parseHexByteList(args[1]) : [];
       if (Object.keys(targets).length === 0) {
@@ -21313,17 +21408,19 @@ var osed_bundle = (() => {
       }
       const options = isPlainObject(args[0]) ? args[0] : { chain: typeof args[0] === "string" ? args[0] : void 0, badchars: args[1], api: args[2] };
       const badchars = parseBadcharsOption((_b = options.badchars) != null ? _b : (_a = lastResult == null ? void 0 : lastResult.args) == null ? void 0 : _a.badchars);
+      const pointerSize = getPointerSize();
+      const wordLabel = pointerSize === 8 ? "QWORDs" : "DWORDs";
       let steps;
       let sourceLabel;
       if (typeof options.chain === "string" && options.chain.trim().length > 0) {
-        steps = parseManualChain(options.chain);
-        sourceLabel = `manual chain (${steps.length} DWORDs)`;
+        steps = parseManualChain(options.chain, pointerSize);
+        sourceLabel = `manual chain (${steps.length} ${wordLabel})`;
       } else if ((lastResult == null ? void 0 : lastResult.command) === "rop.generate" && lastResult.success && lastResult.findings.length > 0) {
         const genResult = lastResult.findings[0];
         const chainPlan = genResult.chain;
         if ((chainPlan == null ? void 0 : chainPlan.steps) && chainPlan.steps.length > 0) {
           steps = chainPlan.steps;
-          sourceLabel = `last rop.generate result (${steps.length} DWORDs)`;
+          sourceLabel = `last rop.generate result (${steps.length} ${wordLabel})`;
         } else {
           const rows2 = [{ Error: "Last rop.generate did not produce a complete chain. Supply a manual chain or re-run rop.generate." }];
           renderRows("Chain Verifier", rows2);
@@ -21340,11 +21437,12 @@ var osed_bundle = (() => {
         badchars,
         api: api_name,
         corpus: currentRopCorpus != null ? currentRopCorpus : void 0,
-        expectedArgCount: options.expectedArgCount ? Number(options.expectedArgCount) : void 0
+        expectedArgCount: options.expectedArgCount ? Number(options.expectedArgCount) : void 0,
+        pointerSize
       });
       section(`Chain Verifier \u2014 ${sourceLabel}`);
       section("Static Analysis");
-      info(`DWORDs: ${report.static.dwordCount}  |  Stack: ${report.static.totalStackBytes} bytes  |  Alignment: ${report.static.alignment}`);
+      info(`${wordLabel}: ${report.static.dwordCount}  |  Stack: ${report.static.totalStackBytes} bytes  |  Alignment: ${report.static.alignment}`);
       if (report.static.badcharHits.length > 0) {
         error(`Bad character violations: ${report.static.badcharHits.length}`);
         for (const hit of report.static.badcharHits) {
@@ -21455,7 +21553,7 @@ var osed_bundle = (() => {
       );
     };
     const executeRopEquiv = (...args) => {
-      var _a;
+      var _a, _b, _c;
       if (args.length === 1 && args[0] === "help") return helperHelp("rop.equiv");
       if (!currentRopCorpus) {
         const rows2 = [{ Error: NO_ROP_CORPUS_MESSAGE }];
@@ -21466,8 +21564,10 @@ var osed_bundle = (() => {
       const equivStale = staleCorpusGuard("Value Recipes", "rop.equiv");
       if (equivStale) return equivStale;
       const options = isPlainObject(args[0]) ? args[0] : { register: args[0], value: args[1], badchars: args[2], preserve: args[3] };
-      const register2 = typeof options.register === "string" ? options.register.trim().toLowerCase() : "eax";
-      const value = options.value !== void 0 ? Number(options.value) >>> 0 : 0;
+      const pointerSize = getPointerSize();
+      const register2 = typeof options.register === "string" ? options.register.trim().toLowerCase() : pointerSize === 8 ? "rax" : "eax";
+      const value = (_a = parseWordArg(options.value, pointerSize)) != null ? _a : pointerSize === 8 ? BigInt(0) : 0;
+      const valueHex = hexWord(value, pointerSize);
       const badchars = parseBadcharsOption(options.badchars);
       const preserve = Array.isArray(options.preserve) ? options.preserve.filter((v) => typeof v === "string") : typeof options.preserve === "string" ? options.preserve.split(/[\s,]+/).filter(Boolean) : [];
       const recipes = solveAllRecipes(
@@ -21476,15 +21576,16 @@ var osed_bundle = (() => {
         value,
         badchars,
         preserve,
-        buildStableAddressPredicate()
+        buildStableAddressPredicate(),
+        pointerSize
       );
-      section(`Value Recipes: ${register2.toUpperCase()} = ${hex32(value)}`);
+      section(`Value Recipes: ${register2.toUpperCase()} = ${valueHex}`);
       if (recipes.length === 0) {
         warn("No viable recipe found for this value/register/badchar combination.");
       }
       const rows = recipes.map((recipe, i) => {
         var _a2;
-        const gadgetAddrs = recipe.steps.filter((s) => s.kind === "gadget" && s.address !== void 0).map((s) => hex32(s.address)).join(" \u2192 ");
+        const gadgetAddrs = recipe.steps.filter((s) => s.kind === "gadget" && s.address !== void 0).map((s) => hexWord(s.address, pointerSize)).join(" \u2192 ");
         return {
           "#": `${i + 1}`,
           Recipe: recipe.recipe,
@@ -21498,14 +21599,14 @@ var osed_bundle = (() => {
       for (const recipe of recipes) {
         info(`\u2500\u2500 ${recipe.recipe} (${recipe.stackBytes} bytes) \u2500\u2500`);
         for (const step of recipe.steps) {
-          const word = step.kind === "gadget" ? hex32(step.address) : (_a = step.placeholder) != null ? _a : hex32(step.value);
+          const word = step.kind === "gadget" ? hexWord(step.address, pointerSize) : (_c = step.placeholder) != null ? _c : hexWord((_b = step.valueBig) != null ? _b : step.value, pointerSize);
           print(`  ${word}  # ${step.comment}`);
         }
       }
       renderRows("Value Recipes", rows);
       setResult({
         command: "rop.equiv",
-        args: { register: register2, value: hex32(value), badchars, preserve },
+        args: { register: register2, value: valueHex, badchars, preserve },
         success: recipes.length > 0,
         findings: recipes,
         warnings: [],

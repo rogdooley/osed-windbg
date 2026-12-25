@@ -1,8 +1,21 @@
 import { CapabilityIndex } from "./capabilities";
-import { ChainStep, GadgetSelection, firstKnownAddress, getStableAddressHint, hex32, isAddressStable, retImmBytes, retImmPadding, setStableAddressHint } from "./chain";
+import { ChainStep, GadgetSelection, firstKnownAddress, getStableAddressHint, hexWord, isAddressStable, retImmBytes, retImmPadding, setStableAddressHint } from "./chain";
 import { RopGadget } from "./types";
 
 export type RecipeKind = "direct" | "negate" | "complement" | "two-add" | "two-sub" | "zero-add" | "zero-sub-neg";
+
+// ---- Width-aware integer helpers (x86 = 32-bit, x64 = 64-bit) ----------------
+
+const MASK32 = BigInt(0xffffffff);
+function widthMask(width: 4 | 8): bigint {
+  return width === 8 ? (BigInt(1) << BigInt(64)) - BigInt(1) : MASK32;
+}
+function toWidth(value: bigint, width: 4 | 8): bigint {
+  return value & widthMask(width);
+}
+function toBig(value: number | bigint): bigint {
+  return typeof value === "bigint" ? value : BigInt(Math.trunc(value));
+}
 
 export interface ValueRecipe {
   steps: ChainStep[];
@@ -14,6 +27,10 @@ export interface ValueRecipe {
 }
 
 const SCRATCH_CANDIDATES = ["eax", "ecx", "edx", "ebx", "esi", "edi"];
+const SCRATCH_CANDIDATES_X64 = ["rax", "rcx", "rdx", "rbx", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+function scratchCandidates(width: 4 | 8): string[] {
+  return width === 8 ? SCRATCH_CANDIDATES_X64 : SCRATCH_CANDIDATES;
+}
 
 const SUBREGISTER_PARENT: Record<string, string> = {
   ax: "eax", al: "eax", ah: "eax",
@@ -25,6 +42,10 @@ const SUBREGISTER_PARENT: Record<string, string> = {
 
 const X86_REGISTERS = new Set<string>([
   "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp",
+  // x64 full registers are valid identities too (their 32/16/8-bit sub-register
+  // forms are not mapped here because the recipes operate on full registers).
+  "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
+  "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
   ...Object.keys(SUBREGISTER_PARENT),
 ]);
 
@@ -187,11 +208,12 @@ function collectClobbers(primaryReg: string, gadgets: RopGadget[], scratch?: str
   return [...set];
 }
 
-function isBadcharFree(value: number, badchars: Set<number>): boolean {
+function isBadcharFree(value: bigint, badchars: Set<number>, width: 4 | 8): boolean {
   if (badchars.size === 0) return true;
-  const w = value >>> 0;
-  for (let i = 0; i < 4; i++) {
-    if (badchars.has((w >>> (i * 8)) & 0xff)) return false;
+  const v = toWidth(value, width);
+  const byteMask = BigInt(0xff);
+  for (let i = 0; i < width; i++) {
+    if (badchars.has(Number((v >> BigInt(i * 8)) & byteMask))) return false;
   }
   return true;
 }
@@ -240,8 +262,12 @@ function gadgetStep(sel: GadgetSelection, comment: string): ChainStep {
   return { kind: "gadget", address: firstKnownAddress(sel.gadget)!, comment };
 }
 
-function valueStep(value: number, comment: string): ChainStep {
-  return { kind: "value", value: value >>> 0, comment };
+function valueStep(value: bigint, comment: string, width: 4 | 8): ChainStep {
+  const v = toWidth(value, width);
+  const low = Number(v & MASK32);
+  // 32-bit words keep using `value` (byte-identical to the old `value >>> 0`);
+  // 64-bit words also carry the full value in `valueBig` for precise emission.
+  return width === 8 ? { kind: "value", value: low, valueBig: v, comment } : { kind: "value", value: low, comment };
 }
 
 function extraPopSteps(gadget: RopGadget): ChainStep[] {
@@ -308,85 +334,97 @@ function emitGadgetWithSideEffects(sel: GadgetSelection, comment: string): Chain
   return steps;
 }
 
-function findTwoValueDecomposition(target: number, badchars: Set<number>, mode: "add" | "sub"): { a: number; b: number } | undefined {
-  const t = target >>> 0;
-  const probes = [
-    0x01010101, 0x02020202, 0x03030303, 0x04040404, 0x05050505,
-    0x06060606, 0x07070707, 0x08080808, 0x09090909, 0x0B0B0B0B,
-    0x0C0C0C0C, 0x0E0E0E0E, 0x0F0F0F0F, 0x10101010, 0x11111111,
-    0x20202020, 0x30303030, 0x40404040, 0x50505050, 0x7F7F7F7F,
-    0x80808080, 0xFEFEFEFE, 0x12345678, 0x55555555, 0xAAAAAAAA,
+// Repeat a byte value across the whole pointer width (0x11 -> 0x11111111 on
+// x86, 0x1111111111111111 on x64), used as a badchar-safe decomposition probe.
+function repeatByte(byte: number, width: 4 | 8): bigint {
+  let v = BigInt(0);
+  for (let i = 0; i < width; i++) v |= BigInt(byte) << BigInt(i * 8);
+  return v;
+}
+
+function findTwoValueDecomposition(target: bigint, badchars: Set<number>, mode: "add" | "sub", width: 4 | 8): { a: bigint; b: bigint } | undefined {
+  const mask = widthMask(width);
+  const t = target & mask;
+  // Order preserved from the original x86 probe list so decomposition choices
+  // are byte-identical on x86: repeated bytes 0x01..0xFE, then (x86 only) the
+  // 0x12345678 probe, then 0x55/0xAA.
+  const headBytes = [
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0b,
+    0x0c, 0x0e, 0x0f, 0x10, 0x11, 0x20, 0x30, 0x40, 0x50, 0x7f, 0x80, 0xfe,
   ];
+  const probes = headBytes.map((byte) => repeatByte(byte, width));
+  if (width === 4) probes.push(BigInt(0x12345678));
+  probes.push(repeatByte(0x55, width), repeatByte(0xaa, width));
   for (const a of probes) {
-    if (!isBadcharFree(a, badchars)) continue;
-    const b = mode === "add" ? ((t - a) >>> 0) : ((a - t) >>> 0);
-    if (isBadcharFree(b, badchars)) return { a, b };
+    if (!isBadcharFree(a, badchars, width)) continue;
+    const b = (mode === "add" ? (t - a) : (a - t)) & mask;
+    if (isBadcharFree(b, badchars, width)) return { a, b };
   }
-  // Exhaustive single-byte sweep: pick byte 0 of A, derive rest
+  // Exhaustive single-byte sweep: pick a repeated byte for A, derive B.
   for (let ab0 = 1; ab0 < 256; ab0++) {
     if (badchars.has(ab0)) continue;
-    const a = ab0 | (ab0 << 8) | (ab0 << 16) | (ab0 << 24);
-    const b = mode === "add" ? ((t - a) >>> 0) : ((a - t) >>> 0);
-    if (isBadcharFree(b, badchars)) return { a, b };
+    const a = repeatByte(ab0, width);
+    const b = (mode === "add" ? (t - a) : (a - t)) & mask;
+    if (isBadcharFree(b, badchars, width)) return { a, b };
   }
   return undefined;
 }
 
-function valueComment(reg: string, value: number): string {
-  return `${reg} = ${hex32(value >>> 0)}`;
+function valueComment(reg: string, value: bigint, width: 4 | 8): string {
+  return `${reg} = ${hexWord(value, width)}`;
 }
 
 function tryDirect(
-  index: CapabilityIndex, reg: string, value: number, badchars: Set<number>, preserve: Set<string>,
+  index: CapabilityIndex, reg: string, value: bigint, badchars: Set<number>, preserve: Set<string>, width: 4 | 8,
 ): ValueRecipe | undefined {
-  if (!isBadcharFree(value, badchars)) return undefined;
+  if (!isBadcharFree(value, badchars, width)) return undefined;
   const pop = findPopGadget(index, reg, preserve);
   if (!pop) return undefined;
   const steps: ChainStep[] = [
     ...emitGadgetWithSideEffects(pop, `pop ${reg}`),
   ];
   // Insert the value right after the gadget address (before any side-effect junk)
-  steps.splice(1, 0, valueStep(value, valueComment(reg, value)));
-  return { steps, recipe: "direct", stackBytes: steps.length * 4, clobbers: collectClobbers(reg, [pop.gadget]) };
+  steps.splice(1, 0, valueStep(value, valueComment(reg, value, width), width));
+  return { steps, recipe: "direct", stackBytes: steps.length * width, clobbers: collectClobbers(reg, [pop.gadget]) };
 }
 
 function tryNegate(
-  index: CapabilityIndex, reg: string, value: number, badchars: Set<number>, preserve: Set<string>,
+  index: CapabilityIndex, reg: string, value: bigint, badchars: Set<number>, preserve: Set<string>, width: 4 | 8,
 ): ValueRecipe | undefined {
-  const negValue = ((-value) >>> 0);
-  if (!isBadcharFree(negValue, badchars)) return undefined;
+  const negValue = toWidth(-value, width);
+  if (!isBadcharFree(negValue, badchars, width)) return undefined;
   const pop = findPopGadget(index, reg, preserve);
   const neg = findUnaryGadget(index, "REGISTER_NEGATE", reg, preserve);
   if (!pop || !neg) return undefined;
   const steps: ChainStep[] = [
     ...emitGadgetWithSideEffects(pop, `pop ${reg}`),
   ];
-  steps.splice(1, 0, valueStep(negValue, `${reg} = neg(${hex32(value >>> 0)}) = ${hex32(negValue)}`));
-  steps.push(...emitGadgetWithSideEffects(neg, `neg ${reg} -> ${hex32(value >>> 0)}`));
-  return { steps, recipe: "negate", stackBytes: steps.length * 4, clobbers: collectClobbers(reg, [pop.gadget, neg.gadget]) };
+  steps.splice(1, 0, valueStep(negValue, `${reg} = neg(${hexWord(value, width)}) = ${hexWord(negValue, width)}`, width));
+  steps.push(...emitGadgetWithSideEffects(neg, `neg ${reg} -> ${hexWord(value, width)}`));
+  return { steps, recipe: "negate", stackBytes: steps.length * width, clobbers: collectClobbers(reg, [pop.gadget, neg.gadget]) };
 }
 
 function tryComplement(
-  index: CapabilityIndex, reg: string, value: number, badchars: Set<number>, preserve: Set<string>,
+  index: CapabilityIndex, reg: string, value: bigint, badchars: Set<number>, preserve: Set<string>, width: 4 | 8,
 ): ValueRecipe | undefined {
-  const notValue = (~value) >>> 0;
-  if (!isBadcharFree(notValue, badchars)) return undefined;
+  const notValue = toWidth(value, width) ^ widthMask(width);
+  if (!isBadcharFree(notValue, badchars, width)) return undefined;
   const pop = findPopGadget(index, reg, preserve);
   const not = findUnaryGadget(index, "REGISTER_NOT", reg, preserve);
   if (!pop || !not) return undefined;
   const steps: ChainStep[] = [
     ...emitGadgetWithSideEffects(pop, `pop ${reg}`),
   ];
-  steps.splice(1, 0, valueStep(notValue, `${reg} = not(${hex32(value >>> 0)}) = ${hex32(notValue)}`));
-  steps.push(...emitGadgetWithSideEffects(not, `not ${reg} -> ${hex32(value >>> 0)}`));
-  return { steps, recipe: "complement", stackBytes: steps.length * 4, clobbers: collectClobbers(reg, [pop.gadget, not.gadget]) };
+  steps.splice(1, 0, valueStep(notValue, `${reg} = not(${hexWord(value, width)}) = ${hexWord(notValue, width)}`, width));
+  steps.push(...emitGadgetWithSideEffects(not, `not ${reg} -> ${hexWord(value, width)}`));
+  return { steps, recipe: "complement", stackBytes: steps.length * width, clobbers: collectClobbers(reg, [pop.gadget, not.gadget]) };
 }
 
 function tryTwoOp(
-  index: CapabilityIndex, reg: string, value: number, badchars: Set<number>, preserve: Set<string>,
-  mode: "add" | "sub",
+  index: CapabilityIndex, reg: string, value: bigint, badchars: Set<number>, preserve: Set<string>,
+  mode: "add" | "sub", width: 4 | 8,
 ): ValueRecipe | undefined {
-  const decomp = findTwoValueDecomposition(value, badchars, mode);
+  const decomp = findTwoValueDecomposition(value, badchars, mode, width);
   if (!decomp) return undefined;
   const capKind = mode === "add" ? "REGISTER_ADD" : "REGISTER_SUB";
   const pop = findPopGadget(index, reg, preserve);
@@ -396,7 +434,7 @@ function tryTwoOp(
   // so a clean `add reg, edx ; ret` beats an `add reg, ecx ; ret N` that would
   // drag in filler words.
   let best: ValueRecipe | undefined;
-  for (const scratch of SCRATCH_CANDIDATES) {
+  for (const scratch of scratchCandidates(width)) {
     if (scratch === reg || preserve.has(scratch)) continue;
     const binGadget = findBinaryGadget(index, capKind, reg, scratch, preserve);
     if (!binGadget) continue;
@@ -406,21 +444,21 @@ function tryTwoOp(
     const steps: ChainStep[] = [];
     // Step 1: pop dst, A
     const popSteps = emitGadgetWithSideEffects(pop, `pop ${reg}`);
-    popSteps.splice(1, 0, valueStep(decomp.a, `${reg} = ${hex32(decomp.a)}`));
+    popSteps.splice(1, 0, valueStep(decomp.a, `${reg} = ${hexWord(decomp.a, width)}`, width));
     steps.push(...popSteps);
     // Step 2: pop scratch, B
     const scratchSteps = emitGadgetWithSideEffects(scratchPop, `pop ${scratch}`);
-    scratchSteps.splice(1, 0, valueStep(decomp.b, `${scratch} = ${hex32(decomp.b)}`));
+    scratchSteps.splice(1, 0, valueStep(decomp.b, `${scratch} = ${hexWord(decomp.b, width)}`, width));
     steps.push(...scratchSteps);
     // Step 3: add/sub dst, scratch
     const op = mode === "add" ? "add" : "sub";
-    steps.push(...emitGadgetWithSideEffects(binGadget, `${op} ${reg}, ${scratch} -> ${hex32(value >>> 0)}`));
+    steps.push(...emitGadgetWithSideEffects(binGadget, `${op} ${reg}, ${scratch} -> ${hexWord(value, width)}`));
 
     const recipe: ValueRecipe = {
       steps,
       recipe: mode === "add" ? "two-add" : "two-sub",
       scratchRegister: scratch,
-      stackBytes: steps.length * 4,
+      stackBytes: steps.length * width,
       clobbers: collectClobbers(reg, [pop.gadget, scratchPop.gadget, binGadget.gadget], scratch),
     };
     if (!best || recipe.stackBytes < best.stackBytes) best = recipe;
@@ -429,13 +467,13 @@ function tryTwoOp(
 }
 
 function tryZeroAdd(
-  index: CapabilityIndex, reg: string, value: number, badchars: Set<number>, preserve: Set<string>,
+  index: CapabilityIndex, reg: string, value: bigint, badchars: Set<number>, preserve: Set<string>, width: 4 | 8,
 ): ValueRecipe | undefined {
-  if (!isBadcharFree(value, badchars)) return undefined;
+  if (!isBadcharFree(value, badchars, width)) return undefined;
   const zero = findZeroGadget(index, reg, preserve);
   if (!zero) return undefined;
 
-  for (const scratch of SCRATCH_CANDIDATES) {
+  for (const scratch of scratchCandidates(width)) {
     if (scratch === reg || preserve.has(scratch)) continue;
     const addGadget = findBinaryGadget(index, "REGISTER_ADD", reg, scratch, preserve);
     if (!addGadget) continue;
@@ -445,15 +483,15 @@ function tryZeroAdd(
     const steps: ChainStep[] = [];
     steps.push(...emitGadgetWithSideEffects(zero, `xor ${reg}, ${reg}`));
     const scratchSteps = emitGadgetWithSideEffects(scratchPop, `pop ${scratch}`);
-    scratchSteps.splice(1, 0, valueStep(value, `${scratch} = ${hex32(value >>> 0)}`));
+    scratchSteps.splice(1, 0, valueStep(value, `${scratch} = ${hexWord(value, width)}`, width));
     steps.push(...scratchSteps);
-    steps.push(...emitGadgetWithSideEffects(addGadget, `add ${reg}, ${scratch} -> ${hex32(value >>> 0)}`));
+    steps.push(...emitGadgetWithSideEffects(addGadget, `add ${reg}, ${scratch} -> ${hexWord(value, width)}`));
 
     return {
       steps,
       recipe: "zero-add",
       scratchRegister: scratch,
-      stackBytes: steps.length * 4,
+      stackBytes: steps.length * width,
       clobbers: collectClobbers(reg, [zero.gadget, scratchPop.gadget, addGadget.gadget], scratch),
     };
   }
@@ -461,14 +499,14 @@ function tryZeroAdd(
 }
 
 function tryZeroSubNeg(
-  index: CapabilityIndex, reg: string, value: number, badchars: Set<number>, preserve: Set<string>,
+  index: CapabilityIndex, reg: string, value: bigint, badchars: Set<number>, preserve: Set<string>, width: 4 | 8,
 ): ValueRecipe | undefined {
-  if (!isBadcharFree(value, badchars)) return undefined;
+  if (!isBadcharFree(value, badchars, width)) return undefined;
   const zero = findZeroGadget(index, reg, preserve);
   const neg = findUnaryGadget(index, "REGISTER_NEGATE", reg, preserve);
   if (!zero || !neg) return undefined;
 
-  for (const scratch of SCRATCH_CANDIDATES) {
+  for (const scratch of scratchCandidates(width)) {
     if (scratch === reg || preserve.has(scratch)) continue;
     const subGadget = findBinaryGadget(index, "REGISTER_SUB", reg, scratch, preserve);
     if (!subGadget) continue;
@@ -478,16 +516,16 @@ function tryZeroSubNeg(
     const steps: ChainStep[] = [];
     steps.push(...emitGadgetWithSideEffects(zero, `xor ${reg}, ${reg}`));
     const scratchSteps = emitGadgetWithSideEffects(scratchPop, `pop ${scratch}`);
-    scratchSteps.splice(1, 0, valueStep(value, `${scratch} = ${hex32(value >>> 0)}`));
+    scratchSteps.splice(1, 0, valueStep(value, `${scratch} = ${hexWord(value, width)}`, width));
     steps.push(...scratchSteps);
-    steps.push(...emitGadgetWithSideEffects(subGadget, `sub ${reg}, ${scratch} -> neg(${hex32(value >>> 0)})`));
-    steps.push(...emitGadgetWithSideEffects(neg, `neg ${reg} -> ${hex32(value >>> 0)}`));
+    steps.push(...emitGadgetWithSideEffects(subGadget, `sub ${reg}, ${scratch} -> neg(${hexWord(value, width)})`));
+    steps.push(...emitGadgetWithSideEffects(neg, `neg ${reg} -> ${hexWord(value, width)}`));
 
     return {
       steps,
       recipe: "zero-sub-neg",
       scratchRegister: scratch,
-      stackBytes: steps.length * 4,
+      stackBytes: steps.length * width,
       clobbers: collectClobbers(reg, [zero.gadget, scratchPop.gadget, subGadget.gadget, neg.gadget], scratch),
     };
   }
@@ -497,13 +535,14 @@ function tryZeroSubNeg(
 export function solveValue(
   index: CapabilityIndex,
   register: string,
-  value: number,
+  value: number | bigint,
   badchars: number[],
   preserveRegisters: string[] = [],
   preferStable?: (address: bigint) => boolean,
+  pointerSize: 4 | 8 = 4,
 ): ValueRecipe | undefined {
   const reg = register.trim().toLowerCase();
-  const v = value >>> 0;
+  const v = toWidth(toBig(value), pointerSize);
   const bc = new Set(badchars.map((b) => b & 0xff));
   const preserve = new Set(preserveRegisters.map((r) => r.trim().toLowerCase()));
   preserve.delete(reg);
@@ -511,13 +550,13 @@ export function solveValue(
   const prevHint = getStableAddressHint();
   setStableAddressHint(preferStable ?? prevHint);
   try {
-    return tryDirect(index, reg, v, bc, preserve)
-      ?? tryNegate(index, reg, v, bc, preserve)
-      ?? tryComplement(index, reg, v, bc, preserve)
-      ?? tryTwoOp(index, reg, v, bc, preserve, "add")
-      ?? tryTwoOp(index, reg, v, bc, preserve, "sub")
-      ?? tryZeroAdd(index, reg, v, bc, preserve)
-      ?? tryZeroSubNeg(index, reg, v, bc, preserve);
+    return tryDirect(index, reg, v, bc, preserve, pointerSize)
+      ?? tryNegate(index, reg, v, bc, preserve, pointerSize)
+      ?? tryComplement(index, reg, v, bc, preserve, pointerSize)
+      ?? tryTwoOp(index, reg, v, bc, preserve, "add", pointerSize)
+      ?? tryTwoOp(index, reg, v, bc, preserve, "sub", pointerSize)
+      ?? tryZeroAdd(index, reg, v, bc, preserve, pointerSize)
+      ?? tryZeroSubNeg(index, reg, v, bc, preserve, pointerSize);
   } finally {
     setStableAddressHint(prevHint);
   }
@@ -526,13 +565,14 @@ export function solveValue(
 export function solveAllRecipes(
   index: CapabilityIndex,
   register: string,
-  value: number,
+  value: number | bigint,
   badchars: number[],
   preserveRegisters: string[] = [],
   preferStable?: (address: bigint) => boolean,
+  pointerSize: 4 | 8 = 4,
 ): ValueRecipe[] {
   const reg = register.trim().toLowerCase();
-  const v = value >>> 0;
+  const v = toWidth(toBig(value), pointerSize);
   const bc = new Set(badchars.map((b) => b & 0xff));
   const preserve = new Set(preserveRegisters.map((r) => r.trim().toLowerCase()));
   preserve.delete(reg);
@@ -542,13 +582,13 @@ export function solveAllRecipes(
   try {
     const recipes: ValueRecipe[] = [];
     const tryPush = (r: ValueRecipe | undefined): void => { if (r) recipes.push(r); };
-    tryPush(tryDirect(index, reg, v, bc, preserve));
-    tryPush(tryNegate(index, reg, v, bc, preserve));
-    tryPush(tryComplement(index, reg, v, bc, preserve));
-    tryPush(tryTwoOp(index, reg, v, bc, preserve, "add"));
-    tryPush(tryTwoOp(index, reg, v, bc, preserve, "sub"));
-    tryPush(tryZeroAdd(index, reg, v, bc, preserve));
-    tryPush(tryZeroSubNeg(index, reg, v, bc, preserve));
+    tryPush(tryDirect(index, reg, v, bc, preserve, pointerSize));
+    tryPush(tryNegate(index, reg, v, bc, preserve, pointerSize));
+    tryPush(tryComplement(index, reg, v, bc, preserve, pointerSize));
+    tryPush(tryTwoOp(index, reg, v, bc, preserve, "add", pointerSize));
+    tryPush(tryTwoOp(index, reg, v, bc, preserve, "sub", pointerSize));
+    tryPush(tryZeroAdd(index, reg, v, bc, preserve, pointerSize));
+    tryPush(tryZeroSubNeg(index, reg, v, bc, preserve, pointerSize));
     recipes.sort((a, b) => a.stackBytes - b.stackBytes);
     return recipes;
   } finally {

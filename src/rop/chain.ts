@@ -40,6 +40,11 @@ export interface ChainStep {
   kind: "gadget" | "value";
   address?: bigint;
   value?: number;
+  // Full-width value for 64-bit (x64) words, where `value` (a JS number) cannot
+  // represent the top bits precisely. When set it takes precedence over `value`
+  // in emission and verification. x86 words leave it unset and keep using
+  // `value`, so all existing behavior is unchanged.
+  valueBig?: bigint;
   // When set, this stack word is an operator-supplied placeholder (e.g. a
   // runtime-dependent address) rather than a resolved constant.
   placeholder?: string;
@@ -361,7 +366,7 @@ export function formatChainPython(plan: { steps: ChainStep[] }, pointerSize: Poi
   for (const step of plan.steps) {
     const word = step.kind === "gadget"
       ? hexWord(step.address!, pointerSize)
-      : step.placeholder ?? hexWord(step.value!, pointerSize);
+      : step.placeholder ?? hexWord(step.valueBig ?? step.value!, pointerSize);
     lines.push(`rop += pack("${fmt}", ${word})  # ${step.comment}`);
   }
   return lines;
@@ -425,7 +430,7 @@ export function formatSynthesisPython(synth: ExportableSynthesis, pointerSize: P
   for (const slot of synth.slots) {
     const word = slot.step.kind === "gadget"
       ? hexWord(slot.step.address!, pointerSize)
-      : slot.step.placeholder ?? hexWord(slot.step.value!, pointerSize);
+      : slot.step.placeholder ?? hexWord(slot.step.valueBig ?? slot.step.value!, pointerSize);
     const offsetLabel = slot.offset < 0 ? `${slot.offset}` : `+${slot.offset}`;
     lines.push(`payload += pack("${fmt}", ${word})  # [${offsetLabel}] ${slot.role}: ${slot.step.comment}`);
   }

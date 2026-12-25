@@ -220,7 +220,7 @@ export const NAMESPACE_HELP_ENTRIES: HelpEntry[] = [
   },
   {
     name: "rop.synthesize",
-    description: "Synthesizes a concrete stack layout from a plan and the current exploit state. Uses cached state from triage(); accepts optional overrides.",
+    description: "Synthesizes a concrete stack layout from a plan and the current exploit state. Uses cached state from triage(); accepts optional overrides. Architecture-aware: on an x86 target it builds a stdcall frame; on an x64 target it builds a Microsoft __fastcall frame — first four integer args in RCX/RDX/R8/R9 (loaded via pop/mov gadgets), a 32-byte shadow (home) space, 16-byte stack alignment at the call, and args 5+ on the stack above the shadow space. Emits 8-byte QWORD slots and <Q-packed Python on x64.",
     usage: "dx @$osed().rop.synthesize(planId)",
     examples: [
       "dx @$osed().rop.synthesize(1)",
@@ -228,7 +228,7 @@ export const NAMESPACE_HELP_ENTRIES: HelpEntry[] = [
   },
   {
     name: "rop.construct",
-    description: "Builds a badchar-safe ROP recipe that loads a value into a register using pop/arithmetic gadgets. Models each gadget's full side effects: emits filler slots for extra pops and `add esp` skips so the chain stays aligned, reports every register the recipe clobbers (including non-pop writes like `mov eax, ...`), and excludes gadgets whose ESP shift cannot be padded (push, sub esp). Pass a preserve list to exclude gadgets that would overwrite registers you need to keep live (e.g. eax already staged for a stdcall frame).",
+    description: "Builds a badchar-safe ROP recipe that loads a value into a register using pop/arithmetic gadgets. Models each gadget's full side effects: emits filler slots for extra pops and `add esp` skips so the chain stays aligned, reports every register the recipe clobbers (including non-pop writes like `mov eax, ...`), and excludes gadgets whose ESP shift cannot be padded (push, sub esp). Pass a preserve list to exclude gadgets that would overwrite registers you need to keep live (e.g. eax already staged for a stdcall frame). Pointer-width aware: on an x64 target it builds 64-bit values (use register names like rax/rcx, values up to 0xFFFFFFFFFFFFFFFF) with width-correct two's-complement/complement/decomposition arithmetic and emits 8-byte <Q words; on x86 it stays 32-bit.",
     usage: "dx @$osed().rop.construct(register, value, badchars?, preserve?)",
     examples: [
       'dx @$osed().rop.construct("ebx", 0x201, "00 0A 0D")',
@@ -238,7 +238,7 @@ export const NAMESPACE_HELP_ENTRIES: HelpEntry[] = [
   },
   {
     name: "rop.setup",
-    description: "Packs a whole set of target registers into a clobber-safe load sequence — the tool for staging a PUSHAD or stdcall frame. Exploits multi-pop gadgets to set several registers per gadget and orders gadgets so none overwrites an already-finalized register; reports honest conflicts when no ordering works. Values must be badchar-free (build tainted values with rop.construct first). Unlike rop.construct, it reasons about all target registers at once.",
+    description: "Packs a whole set of target registers into a clobber-safe load sequence — the tool for staging a PUSHAD or stdcall frame. Exploits multi-pop gadgets to set several registers per gadget and orders gadgets so none overwrites an already-finalized register; reports honest conflicts when no ordering works. Values must be badchar-free (build tainted values with rop.construct first). Unlike rop.construct, it reasons about all target registers at once. x86 only: multi-register packing uses sub-register parent mapping and PUSHAD/stdcall framing. On an x64 target this command declines — use rop.synthesize/rop.generate, whose fastcall frame loads RCX/RDX/R8/R9 directly, or rop.construct for a single 64-bit register.",
     usage: 'dx @$osed().rop.setup("reg=value reg=value ...", badchars?)',
     examples: [
       'dx @$osed().rop.setup("edi=0x10001000 ebx=0x40", "00 0A 0D")',
@@ -282,7 +282,7 @@ export const NAMESPACE_HELP_ENTRIES: HelpEntry[] = [
   },
   {
     name: "rop.verify",
-    description: "Chain verifier. Inspects a generated or manually supplied ROP chain for bad characters, unresolved placeholders, stack consumption, and register side effects. Reports static validity separately from a DWORD-by-DWORD runtime trace with ESP movement and register state. Never modifies the chain — read-only analysis.",
+    description: "Chain verifier. Inspects a generated or manually supplied ROP chain for bad characters, unresolved placeholders, stack consumption, and register side effects. Reports static validity separately from a word-by-word runtime trace with stack-pointer movement and register state. Never modifies the chain — read-only analysis. Pointer-width aware: on an x64 target it treats each slot as an 8-byte QWORD, scans all 8 bytes for badchars, does not truncate 64-bit addresses, and traces 64-bit registers (rax..r15); on x86 it stays DWORD-based.",
     usage: 'dx @$osed().rop.verify(chain?, badchars?, api?)',
     examples: [
       'dx @$osed().rop.verify()                                          // verify last rop.generate result',
@@ -317,7 +317,7 @@ export const NAMESPACE_HELP_ENTRIES: HelpEntry[] = [
   },
   {
     name: "rop.equiv",
-    description: "Shows all viable value-construction recipes for loading a value into a register with the current corpus. Sorted by stack cost. Useful for manual chain building or debugging why a value can't be constructed.",
+    description: "Shows all viable value-construction recipes for loading a value into a register with the current corpus. Sorted by stack cost. Useful for manual chain building or debugging why a value can't be constructed. Pointer-width aware: on an x64 target it builds 64-bit values (rax/rcx/... , values up to 0xFFFFFFFFFFFFFFFF) and defaults the register to rax; on x86 it stays 32-bit and defaults to eax.",
     usage: 'dx @$osed().rop.equiv(register, value, badchars?, preserve?)',
     examples: [
       'dx @$osed().rop.equiv("eax", 0x40, "00 0A 0D")',

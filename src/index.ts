@@ -176,6 +176,9 @@ function buildExploitStateFromTriage(findings: Record<string, unknown>): Exploit
       badchars,
       apiResolution: "either",
     },
+    // Drives architecture-aware synthesis: pointerSize 8 routes synthesize() to
+    // the x64 fastcall frame (RCX/RDX/R8/R9 + shadow space).
+    pointerSize: getPointerSize(),
   };
 }
 
@@ -1684,6 +1687,7 @@ function bindApi(): OsedApi {
             badchars: [],
             apiResolution: "either",
           },
+          pointerSize: getPointerSize(),
         };
       }
       cachedExploitState = mergeExploitStateOverrides(cachedExploitState, overrides);
@@ -1815,6 +1819,30 @@ function bindApi(): OsedApi {
     return parsed.filter((entry): entry is number => Number.isInteger(entry) && entry >= 0 && entry <= 0xff);
   };
 
+  // Parse a target value argument at the current pointer width. On x64 a value
+  // may exceed 2^32 (and 2^53), so parse via BigInt to keep full precision; on
+  // x86 the result stays a uint32 number, byte-identical to the old parsing.
+  const parseWordArg = (raw: unknown, pointerSize: 4 | 8): number | bigint | undefined => {
+    if (raw === undefined || raw === null) return undefined;
+    let big: bigint;
+    try {
+      if (typeof raw === "bigint") big = raw;
+      else if (typeof raw === "string") {
+        const s = raw.trim();
+        if (s.length === 0) return undefined;
+        big = BigInt(/^-?0x/i.test(s) || /^-?\d+$/.test(s) ? s : `0x${s}`);
+      } else {
+        const n = Number(raw);
+        if (!Number.isFinite(n)) return undefined;
+        big = BigInt(Math.trunc(n));
+      }
+    } catch {
+      return undefined;
+    }
+    if (pointerSize === 8) return BigInt.asUintN(64, big);
+    return Number(BigInt.asUintN(32, big)) >>> 0;
+  };
+
   const renderFlatFrame = (
     command: string,
     title: string,
@@ -1921,9 +1949,10 @@ function bindApi(): OsedApi {
     }
     const constructStale = staleCorpusGuard("Value Construction", "rop.construct");
     if (constructStale) return constructStale;
+    const pointerSize = getPointerSize();
     const register = typeof args[0] === "string" ? args[0].toLowerCase() : undefined;
-    const rawValue = args[1] !== undefined ? Number(args[1]) : NaN;
-    const value = Number.isFinite(rawValue) ? rawValue >>> 0 : undefined;
+    const value = parseWordArg(args[1], pointerSize);
+    const valueHex = value === undefined ? "?" : hexWord(value, pointerSize);
     const badchars = Array.isArray(parseHexByteList(args[2])) ? parseHexByteList(args[2]) as number[] : [];
     const preserve = parseRegisterList(args[3]);
     if (!register || value === undefined) {
@@ -1932,17 +1961,17 @@ function bindApi(): OsedApi {
       setResult({ command: "rop.construct", args: { register, value }, success: false, findings: [], warnings: [], errors: ["Missing register or value."] });
       return toDxResult("Value Construction", rows);
     }
-    const recipe = solveValue(currentRopCorpus, register, value, badchars, preserve, buildStableAddressPredicate());
+    const recipe = solveValue(currentRopCorpus, register, value, badchars, preserve, buildStableAddressPredicate(), pointerSize);
     if (!recipe) {
       const preserveNote = preserve.length > 0 ? ` while preserving ${preserve.join(", ")}` : "";
-      const rows = [{ Error: `No arithmetic construction found for ${register} = ${hex32(value)}${preserveNote}` }];
+      const rows = [{ Error: `No arithmetic construction found for ${register} = ${valueHex}${preserveNote}` }];
       renderRows("Value Construction", rows);
-      setResult({ command: "rop.construct", args: { register, value, badchars, preserve }, success: false, findings: [], warnings: [], errors: [`No recipe found for ${register} = ${hex32(value)}${preserveNote}`] });
+      setResult({ command: "rop.construct", args: { register, value: valueHex, badchars, preserve }, success: false, findings: [], warnings: [], errors: [`No recipe found for ${register} = ${valueHex}${preserveNote}`] });
       return toDxResult("Value Construction", rows);
     }
     // ret N padding must sit after the following gadget address, not before it.
     recipe.steps = fixRetImmPadding(recipe.steps);
-    out.section(`Value Construction: ${register} = ${hex32(value)}`);
+    out.section(`Value Construction: ${register} = ${valueHex}`);
     out.info(`Recipe: ${recipe.recipe} | Stack: ${recipe.stackBytes} bytes${recipe.scratchRegister ? ` | Scratch: ${recipe.scratchRegister}` : ""} | Clobbers: ${recipe.clobbers.join(", ")}`);
     // Incidental clobbers = everything the recipe changes besides the target and
     // the (deliberate) scratch register.
@@ -1956,13 +1985,17 @@ function bindApi(): OsedApi {
     }
     const rows = recipe.steps.map((step) => ({
       Type: step.kind,
-      Value: step.address !== undefined ? hex32(step.address) : step.value !== undefined ? hex32(step.value) : step.placeholder ?? "",
+      Value: step.address !== undefined
+        ? hexWord(step.address, pointerSize)
+        : step.valueBig !== undefined
+          ? hexWord(step.valueBig, pointerSize)
+          : step.value !== undefined ? hexWord(step.value, pointerSize) : step.placeholder ?? "",
       Meaning: step.comment,
     }));
     renderRows("Value Construction", rows);
     setResult({
       command: "rop.construct",
-      args: { register, value, badchars },
+      args: { register, value: valueHex, badchars },
       success: true,
       findings: [{ recipe: recipe.recipe, steps: recipe.steps, scratchRegister: recipe.scratchRegister, stackBytes: recipe.stackBytes, clobbers: recipe.clobbers }],
       warnings: [],
@@ -1983,6 +2016,17 @@ function bindApi(): OsedApi {
     }
     const setupStale = staleCorpusGuard("Register Setup", "rop.setup");
     if (setupStale) return setupStale;
+    if (getPointerSize() === 8) {
+      // Multi-register packing (shadow-register scheduling, sub-register parent
+      // mapping, PUSHAD/stdcall framing) is x86-specific. On x64 the fastcall
+      // synthesizer sets RCX/RDX/R8/R9 directly — don't emit a misleading
+      // 32-bit packing chain here.
+      const msg = "rop.setup (multi-register packing) is x86-only. On x64, use rop.generate — the fastcall synthesizer loads RCX/RDX/R8/R9 and the shadow space directly. For a single 64-bit register, use rop.construct.";
+      const rows = [{ Error: msg }];
+      renderRows("Register Setup", rows);
+      setResult({ command: "rop.setup", args: {}, success: false, findings: [], warnings: [], errors: [msg] });
+      return toDxResult("Register Setup", rows);
+    }
     const targets = parseRegisterTargets(args[0]);
     const badchars = Array.isArray(parseHexByteList(args[1])) ? parseHexByteList(args[1]) as number[] : [];
     if (Object.keys(targets).length === 0) {
@@ -3125,12 +3169,14 @@ function bindApi(): OsedApi {
     const badchars = parseBadcharsOption(options.badchars ?? (lastResult?.args as Record<string, unknown> | undefined)?.badchars);
 
     // Determine the chain to verify: manual chain string, or last rop.generate result
+    const pointerSize = getPointerSize();
+    const wordLabel = pointerSize === 8 ? "QWORDs" : "DWORDs";
     let steps: import("./rop/chain").ChainStep[];
     let sourceLabel: string;
 
     if (typeof options.chain === "string" && options.chain.trim().length > 0) {
-      steps = parseManualChain(options.chain);
-      sourceLabel = `manual chain (${steps.length} DWORDs)`;
+      steps = parseManualChain(options.chain, pointerSize);
+      sourceLabel = `manual chain (${steps.length} ${wordLabel})`;
     } else if (
       lastResult?.command === "rop.generate" &&
       lastResult.success &&
@@ -3140,7 +3186,7 @@ function bindApi(): OsedApi {
       const chainPlan = genResult.chain as { steps: import("./rop/chain").ChainStep[] } | undefined;
       if (chainPlan?.steps && chainPlan.steps.length > 0) {
         steps = chainPlan.steps;
-        sourceLabel = `last rop.generate result (${steps.length} DWORDs)`;
+        sourceLabel = `last rop.generate result (${steps.length} ${wordLabel})`;
       } else {
         const rows = [{ Error: "Last rop.generate did not produce a complete chain. Supply a manual chain or re-run rop.generate." }];
         renderRows("Chain Verifier", rows);
@@ -3163,6 +3209,7 @@ function bindApi(): OsedApi {
       api: api_name,
       corpus: currentRopCorpus ?? undefined,
       expectedArgCount: options.expectedArgCount ? Number(options.expectedArgCount) : undefined,
+      pointerSize,
     });
 
     // ── Format output ──────────────────────────────────────────────────
@@ -3170,7 +3217,7 @@ function bindApi(): OsedApi {
 
     // Static report
     out.section("Static Analysis");
-    out.info(`DWORDs: ${report.static.dwordCount}  |  Stack: ${report.static.totalStackBytes} bytes  |  Alignment: ${report.static.alignment}`);
+    out.info(`${wordLabel}: ${report.static.dwordCount}  |  Stack: ${report.static.totalStackBytes} bytes  |  Alignment: ${report.static.alignment}`);
 
     if (report.static.badcharHits.length > 0) {
       out.error(`Bad character violations: ${report.static.badcharHits.length}`);
@@ -3326,8 +3373,10 @@ function bindApi(): OsedApi {
     const options = isPlainObject(args[0])
       ? args[0]
       : { register: args[0], value: args[1], badchars: args[2], preserve: args[3] };
-    const register = typeof options.register === "string" ? options.register.trim().toLowerCase() : "eax";
-    const value = options.value !== undefined ? Number(options.value) >>> 0 : 0;
+    const pointerSize = getPointerSize();
+    const register = typeof options.register === "string" ? options.register.trim().toLowerCase() : (pointerSize === 8 ? "rax" : "eax");
+    const value = parseWordArg(options.value, pointerSize) ?? (pointerSize === 8 ? BigInt(0) : 0);
+    const valueHex = hexWord(value, pointerSize);
     const badchars = parseBadcharsOption(options.badchars);
     const preserve = Array.isArray(options.preserve)
       ? options.preserve.filter((v): v is string => typeof v === "string")
@@ -3340,16 +3389,17 @@ function bindApi(): OsedApi {
       badchars,
       preserve,
       buildStableAddressPredicate(),
+      pointerSize,
     );
 
-    out.section(`Value Recipes: ${register.toUpperCase()} = ${hex32(value)}`);
+    out.section(`Value Recipes: ${register.toUpperCase()} = ${valueHex}`);
     if (recipes.length === 0) {
       out.warn("No viable recipe found for this value/register/badchar combination.");
     }
     const rows: Array<Record<string, string>> = recipes.map((recipe, i) => {
       const gadgetAddrs = recipe.steps
         .filter((s) => s.kind === "gadget" && s.address !== undefined)
-        .map((s) => hex32(s.address!))
+        .map((s) => hexWord(s.address!, pointerSize))
         .join(" → ");
       return {
         "#": `${i + 1}`,
@@ -3366,8 +3416,8 @@ function bindApi(): OsedApi {
       out.info(`── ${recipe.recipe} (${recipe.stackBytes} bytes) ──`);
       for (const step of recipe.steps) {
         const word = step.kind === "gadget"
-          ? hex32(step.address!)
-          : step.placeholder ?? hex32(step.value!);
+          ? hexWord(step.address!, pointerSize)
+          : step.placeholder ?? hexWord(step.valueBig ?? step.value!, pointerSize);
         out.print(`  ${word}  # ${step.comment}`);
       }
     }
@@ -3375,7 +3425,7 @@ function bindApi(): OsedApi {
     renderRows("Value Recipes", rows);
     setResult({
       command: "rop.equiv",
-      args: { register, value: hex32(value), badchars, preserve },
+      args: { register, value: valueHex, badchars, preserve },
       success: recipes.length > 0,
       findings: recipes,
       warnings: [],

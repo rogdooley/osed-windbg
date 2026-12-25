@@ -1,4 +1,4 @@
-import type { ChainStep } from "./chain";
+import { hexWord, type ChainStep, type PointerSize } from "./chain";
 import type { CapabilityIndex } from "./capabilities";
 import type { RopGadget } from "./types";
 import { STDCALL_ARG_COUNT, type ApiExploitStrategy } from "./planner";
@@ -11,6 +11,7 @@ export interface VerifyInput {
   api?: string;                        // expected API (validates frame structure)
   corpus?: CapabilityIndex;            // when available, enables runtime trace
   expectedArgCount?: number;           // override frame arg count
+  pointerSize?: PointerSize;           // 4 (x86, default) or 8 (x64) — word/stack-slot width
 }
 
 export interface BadcharHit {
@@ -80,30 +81,39 @@ export interface VerificationReport {
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
 
-function hex32(v: number): string {
-  return `0x${(v >>> 0).toString(16).toUpperCase().padStart(8, "0")}`;
+// Render a value at the chain's word width (8 hex on x86, 16 on x64). On x86
+// hexWord(v, 4) is byte-identical to the old hex32.
+function hexW(v: bigint | number, ps: PointerSize): string {
+  return hexWord(v, ps);
 }
 
-function dwordBytes(value: number): number[] {
-  const v = value >>> 0;
-  return [(v) & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff];
+// The low-endian bytes of a word, `ps` of them (4 on x86, 8 on x64).
+function wordBytes(value: bigint, ps: PointerSize): number[] {
+  const byteMask = BigInt(0xff);
+  const out: number[] = [];
+  for (let i = 0; i < ps; i++) out.push(Number((value >> BigInt(i * 8)) & byteMask));
+  return out;
 }
 
-function resolveStepDword(step: ChainStep): number | undefined {
-  if (step.kind === "gadget" && step.address !== undefined) return Number(step.address) >>> 0;
-  if (step.value !== undefined) return step.value >>> 0;
+// The full-width word a step contributes: a gadget address, an explicit 64-bit
+// value (valueBig), or a 32-bit value. Addresses are NOT truncated to 32 bits.
+function resolveStepWord(step: ChainStep): bigint | undefined {
+  if (step.kind === "gadget" && step.address !== undefined) return step.address;
+  if (step.valueBig !== undefined) return step.valueBig;
+  if (step.value !== undefined) return BigInt(step.value >>> 0);
   return undefined;
 }
 
-function stepDwordHex(step: ChainStep): string {
-  const v = resolveStepDword(step);
-  return v !== undefined ? hex32(v) : "????????";
+function stepWordHex(step: ChainStep, ps: PointerSize): string {
+  const v = resolveStepWord(step);
+  return v !== undefined ? hexW(v, ps) : (ps === 8 ? "????????????????" : "????????");
 }
 
 // ─── Static analysis ───────────────────────────────────────────────────────
 
 function analyzeStatic(input: VerifyInput): StaticReport {
   const { steps, badchars } = input;
+  const ps: PointerSize = input.pointerSize ?? 4;
   const badSet = new Set(badchars.map(b => b & 0xff));
   const hits: BadcharHit[] = [];
   const unresolved: UnresolvedEntry[] = [];
@@ -111,7 +121,7 @@ function analyzeStatic(input: VerifyInput): StaticReport {
 
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
-    const byteOffset = i * 4;
+    const byteOffset = i * ps;
 
     if (step.placeholder) {
       unresolved.push({
@@ -123,19 +133,19 @@ function analyzeStatic(input: VerifyInput): StaticReport {
       continue;
     }
 
-    const dword = resolveStepDword(step);
-    if (dword === undefined) continue;
+    const word = resolveStepWord(step);
+    if (word === undefined) continue;
 
     if (badSet.size > 0) {
-      const bytes = dwordBytes(dword);
-      for (let pos = 0; pos < 4; pos++) {
+      const bytes = wordBytes(word, ps);
+      for (let pos = 0; pos < ps; pos++) {
         if (badSet.has(bytes[pos])) {
           hits.push({
             stepIndex: i,
             byteOffset: byteOffset + pos,
             byte: bytes[pos],
             bytePosition: pos,
-            dwordHex: hex32(dword),
+            dwordHex: hexW(word, ps),
             comment: step.comment,
           });
         }
@@ -143,8 +153,8 @@ function analyzeStatic(input: VerifyInput): StaticReport {
     }
   }
 
-  const totalBytes = steps.length * 4;
-  const aligned = totalBytes % 4 === 0;
+  const totalBytes = steps.length * ps;
+  const aligned = totalBytes % ps === 0;
 
   // Frame validation: if an API is specified, validate the frame word count.
   //
@@ -278,15 +288,31 @@ function cloneRegs(regs: TraceRegisterState): TraceRegisterState {
 }
 
 const X86_REGS = ["eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp"];
+const X64_REGS = ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+function regsFor(ps: PointerSize): string[] {
+  return ps === 8 ? X64_REGS : X86_REGS;
+}
+// A `[reg]` memory operand, matching the arch's register names.
+function derefRegex(ps: PointerSize): RegExp {
+  return ps === 8 ? /\[(r[a-z0-9]{1,3})\]/ : /\[(e[a-z]{2})\]/;
+}
+// A "reg ←" side-effect prefix, matching the arch's register names.
+function regWriteRegex(ps: PointerSize): RegExp {
+  return ps === 8 ? /^(r[a-z0-9]{1,3}) ←/ : /^(e[a-z]{2}) ←/;
+}
 
 function simulateGadget(
   gadget: GadgetInfo,
   regs: TraceRegisterState,
   steps: ChainStep[],
   currentIndex: number,
+  ps: PointerSize,
 ): { consumed: number; sideEffects: string[]; popTargets: Array<{ reg: string; stepIndex: number }> } {
   const sideEffects: string[] = [];
   const popTargets: Array<{ reg: string; stepIndex: number }> = [];
+  const REGS = regsFor(ps);
+  const mask = ps === 8 ? (BigInt(1) << BigInt(64)) - BigInt(1) : BigInt(0xffffffff);
+  const isConcrete = (s: string | undefined): boolean => !!s && /^0x[0-9a-f]+$/i.test(s);
   let consumed = 0;
 
   for (const instr of gadget.instructions) {
@@ -301,13 +327,13 @@ function simulateGadget(
 
     if (m === "pop") {
       const reg = ops[0];
-      if (reg && X86_REGS.includes(reg)) {
+      if (reg && REGS.includes(reg)) {
         consumed++;
         const targetIdx = currentIndex + consumed;
         if (targetIdx < steps.length) {
           const targetStep = steps[targetIdx];
-          const val = resolveStepDword(targetStep);
-          regs[reg] = val !== undefined ? hex32(val) : (targetStep.placeholder ?? "?");
+          const val = resolveStepWord(targetStep);
+          regs[reg] = val !== undefined ? hexW(val, ps) : (targetStep.placeholder ?? "?");
           popTargets.push({ reg, stepIndex: targetIdx });
         } else {
           regs[reg] = "? (past end of chain)";
@@ -316,7 +342,7 @@ function simulateGadget(
       }
     } else if (m === "xchg") {
       const [a, b] = ops;
-      if (a && b && X86_REGS.includes(a) && X86_REGS.includes(b)) {
+      if (a && b && REGS.includes(a) && REGS.includes(b)) {
         const tmp = regs[a] ?? "?";
         regs[a] = regs[b] ?? "?";
         regs[b] = tmp;
@@ -327,13 +353,13 @@ function simulateGadget(
       const src = ops[1];
       if (dst && src) {
         // mov reg, reg
-        if (X86_REGS.includes(dst) && X86_REGS.includes(src)) {
+        if (REGS.includes(dst) && REGS.includes(src)) {
           regs[dst] = regs[src] ?? "?";
           sideEffects.push(`${dst} ← ${src} (${regs[src] ?? "?"})`);
         }
         // mov reg, [reg] (deref)
-        else if (X86_REGS.includes(dst)) {
-          const match = /\[(e[a-z]{2})\]/.exec(src);
+        else if (REGS.includes(dst)) {
+          const match = derefRegex(ps).exec(src);
           if (match) {
             const ptrReg = match[1];
             regs[dst] = `*[${regs[ptrReg] ?? ptrReg}]`;
@@ -344,21 +370,21 @@ function simulateGadget(
         }
         // mov [reg], reg (store) — no register change
         else {
-          const dstMatch = /\[(e[a-z]{2})\]/.exec(dst);
-          if (dstMatch && X86_REGS.includes(src)) {
+          const dstMatch = derefRegex(ps).exec(dst);
+          if (dstMatch && REGS.includes(src)) {
             sideEffects.push(`*[${dstMatch[1]}] ← ${src} (${regs[src] ?? "?"})`);
           }
         }
       }
     } else if (m === "add" || m === "sub") {
       const reg = ops[0];
-      if (reg && X86_REGS.includes(reg)) {
+      if (reg && REGS.includes(reg)) {
         const immMatch = /^(?:0x)?([0-9a-f]+)$/i.exec(ops[1] ?? "");
-        if (immMatch && regs[reg] && /^0x[0-9A-F]+$/i.test(regs[reg])) {
-          const current = parseInt(regs[reg].replace(/^0x/i, ""), 16) >>> 0;
-          const imm = parseInt(immMatch[1], 16) >>> 0;
-          const result = m === "add" ? (current + imm) >>> 0 : (current - imm) >>> 0;
-          regs[reg] = hex32(result);
+        if (immMatch && isConcrete(regs[reg])) {
+          const current = BigInt(regs[reg]) & mask;
+          const imm = BigInt(`0x${immMatch[1]}`) & mask;
+          const result = (m === "add" ? current + imm : current - imm) & mask;
+          regs[reg] = hexW(result, ps);
         } else {
           regs[reg] = "?";
         }
@@ -366,24 +392,24 @@ function simulateGadget(
       }
     } else if (m === "xor") {
       const [a, b] = ops;
-      if (a === b && X86_REGS.includes(a)) {
-        regs[a] = hex32(0);
+      if (a === b && REGS.includes(a)) {
+        regs[a] = hexW(BigInt(0), ps);
         sideEffects.push(`${a} ← 0 (xor self)`);
-      } else if (a && X86_REGS.includes(a)) {
+      } else if (a && REGS.includes(a)) {
         regs[a] = "?";
         sideEffects.push(`xor ${a}, ${b} (clobber)`);
       }
     } else if (m === "neg" || m === "not" || m === "inc" || m === "dec") {
       const reg = ops[0];
-      if (reg && X86_REGS.includes(reg)) {
-        if (regs[reg] && /^0x[0-9A-F]+$/i.test(regs[reg])) {
-          const v = parseInt(regs[reg].replace(/^0x/i, ""), 16) >>> 0;
-          let result: number;
-          if (m === "neg") result = (-v) >>> 0;
-          else if (m === "not") result = (~v) >>> 0;
-          else if (m === "inc") result = (v + 1) >>> 0;
-          else result = (v - 1) >>> 0;
-          regs[reg] = hex32(result);
+      if (reg && REGS.includes(reg)) {
+        if (isConcrete(regs[reg])) {
+          const v = BigInt(regs[reg]) & mask;
+          let result: bigint;
+          if (m === "neg") result = (-v) & mask;
+          else if (m === "not") result = v ^ mask;
+          else if (m === "inc") result = (v + BigInt(1)) & mask;
+          else result = (v - BigInt(1)) & mask;
+          regs[reg] = hexW(result, ps);
         } else {
           regs[reg] = "?";
         }
@@ -393,13 +419,13 @@ function simulateGadget(
       sideEffects.push(`jmp ${ops[0]} (dispatch)`);
       break;
     } else if (m === "push") {
-      if (ops[0] && X86_REGS.includes(ops[0])) {
+      if (ops[0] && REGS.includes(ops[0])) {
         sideEffects.push(`push ${ops[0]} (${regs[ops[0]] ?? "?"})`);
       }
     } else if (m === "nop" || m === "int3") {
       // no-op
     } else {
-      if (ops[0] && X86_REGS.includes(ops[0])) {
+      if (ops[0] && REGS.includes(ops[0])) {
         sideEffects.push(`${instr.originalText} (may clobber ${ops[0]})`);
       }
     }
@@ -410,6 +436,7 @@ function simulateGadget(
 
 function analyzeRuntime(input: VerifyInput): RuntimeReport {
   const { steps, corpus } = input;
+  const ps: PointerSize = input.pointerSize ?? 4;
 
   if (!corpus) {
     return {
@@ -424,7 +451,7 @@ function analyzeRuntime(input: VerifyInput): RuntimeReport {
   }
 
   const regs: TraceRegisterState = {};
-  for (const r of X86_REGS) regs[r] = "?";
+  for (const r of regsFor(ps)) regs[r] = "?";
 
   const trace: TraceStep[] = [];
   const assumptions: string[] = [];
@@ -434,8 +461,8 @@ function analyzeRuntime(input: VerifyInput): RuntimeReport {
   let i = 0;
   while (i < steps.length) {
     const step = steps[i];
-    const espOffset = i * 4;
-    const dword = stepDwordHex(step);
+    const espOffset = i * ps;
+    const dword = stepWordHex(step, ps);
 
     if (step.placeholder) {
       trace.push({
@@ -474,7 +501,7 @@ function analyzeRuntime(input: VerifyInput): RuntimeReport {
         continue;
       }
 
-      const { consumed, sideEffects, popTargets } = simulateGadget(gadget, regs, steps, i);
+      const { consumed, sideEffects, popTargets } = simulateGadget(gadget, regs, steps, i, ps);
 
       // Semantic engine is the authority on this gadget's effects; record where
       // it cannot fully model them so the hand-trace is not over-trusted.
@@ -491,7 +518,7 @@ function analyzeRuntime(input: VerifyInput): RuntimeReport {
         registerWrites.set(reg, writes);
       }
       for (const effect of sideEffects) {
-        const match = /^(e[a-z]{2}) ←/.exec(effect);
+        const match = regWriteRegex(ps).exec(effect);
         if (match) {
           const writes = registerWrites.get(match[1]) ?? [];
           writes.push(i);
@@ -516,8 +543,8 @@ function analyzeRuntime(input: VerifyInput): RuntimeReport {
         if (opIdx < steps.length) {
           trace.push({
             stepIndex: opIdx,
-            espOffset: opIdx * 4,
-            dwordHex: stepDwordHex(steps[opIdx]),
+            espOffset: opIdx * ps,
+            dwordHex: stepWordHex(steps[opIdx], ps),
             action: `POP operand for: ${step.comment}`,
             kind: "pop-operand",
             registersAfter: cloneRegs(regs),
@@ -532,14 +559,14 @@ function analyzeRuntime(input: VerifyInput): RuntimeReport {
       if (lastInstr?.mnemonic === "ret" && lastInstr.operands.length > 0) {
         const retN = parseInt(lastInstr.operands[0].replace(/^0x/i, ""), 16);
         if (retN > 0) {
-          const padCount = Math.floor(retN / 4);
+          const padCount = Math.floor(retN / ps);
           for (let p = 0; p < padCount; p++) {
             const padIdx = i + 1 + consumed + p;
             if (padIdx < steps.length) {
               trace.push({
                 stepIndex: padIdx,
-                espOffset: padIdx * 4,
-                dwordHex: stepDwordHex(steps[padIdx]),
+                espOffset: padIdx * ps,
+                dwordHex: stepWordHex(steps[padIdx], ps),
                 action: `PADDING (ret ${retN} skip)`,
                 kind: "padding",
                 registersAfter: cloneRegs(regs),
@@ -619,14 +646,22 @@ export function verifyChain(input: VerifyInput): VerificationReport {
  * Each token is a DWORD: "10022D64 1005D060 DEADBEEF"
  * Tokens that don't parse as hex become placeholders.
  */
-export function parseManualChain(input: string): ChainStep[] {
+export function parseManualChain(input: string, pointerSize: PointerSize = 4): ChainStep[] {
   const tokens = input.trim().split(/\s+/).filter(t => t.length > 0);
+  const hexDigits = pointerSize === 8 ? 16 : 8;
+  const word = pointerSize === 8 ? "QWORD" : "DWORD";
+  const tokenRe = new RegExp(`^[0-9a-fA-F]{1,${hexDigits}}$`);
   return tokens.map((token, i) => {
     const cleaned = token.replace(/^0x/i, "");
-    const value = parseInt(cleaned, 16);
-    if (/^[0-9a-fA-F]{1,8}$/.test(cleaned) && Number.isFinite(value)) {
-      return { kind: "value" as const, value: value >>> 0, comment: `DWORD ${i}` };
+    if (tokenRe.test(cleaned)) {
+      // Parse with BigInt so 64-bit qwords keep full precision; a 32-bit chain
+      // stays byte-identical (value only, no valueBig).
+      const big = BigInt(`0x${cleaned}`);
+      const low = Number(big & BigInt(0xffffffff));
+      return pointerSize === 8
+        ? { kind: "value" as const, value: low, valueBig: big, comment: `${word} ${i}` }
+        : { kind: "value" as const, value: low, comment: `${word} ${i}` };
     }
-    return { kind: "value" as const, placeholder: token, comment: `DWORD ${i} (unresolved)` };
+    return { kind: "value" as const, placeholder: token, comment: `${word} ${i} (unresolved)` };
   });
 }

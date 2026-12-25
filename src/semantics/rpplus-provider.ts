@@ -32,8 +32,11 @@ function parseAddress(line: string): number | undefined {
     return undefined;
   }
 
+  // Do NOT truncate to uint32 — x64 gadget addresses exceed 32 bits. parseInt of
+  // a hex string is already non-negative, so the old `>>> 0` was a no-op for
+  // in-range x86 addresses and only served to mangle 64-bit ones.
   const value = Number.parseInt(match[1], 16);
-  return Number.isFinite(value) ? value >>> 0 : undefined;
+  return Number.isFinite(value) ? value : undefined;
 }
 
 function splitInstructionParts(line: string): string[] {

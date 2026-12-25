@@ -7,6 +7,29 @@ first appeared or materially changed; they are not package release dates.
 
 ## Timeline
 
+### 2026-12-25 - x64 semantic ROP synthesis
+
+- Made the semantic ROP backend architecture-aware end-to-end while keeping x86
+  output byte-for-byte identical.
+- Phase 0-1: width plumbing and an arch-aware register/stack model (x86 vs x64
+  register sets, pointer width, stack-pointer/word-size).
+- Phase 2: REX-aware x64 backward disassembler for gadget discovery (REX.W/R/X/B,
+  64-bit addressing, RIP-relative, `movabs`).
+- Phase 3: Microsoft `__fastcall` call-frame synthesis (first four integer args in
+  RCX/RDX/R8/R9, 32-byte shadow/home space, 16-byte stack alignment at the call,
+  args 5+ above the shadow space); 64-bit value construction in `value_solver`
+  (width-correct two's-complement / complement / two-value decomposition via
+  BigInt, x64 scratch registers); and an arch-aware chain verifier (8-byte QWORD
+  slots, all-8-byte badchar scan, no 64-bit address truncation, 64-bit register
+  trace).
+- Phase 4: command surface wired for x64 — `rop.construct` / `rop.equiv` build
+  64-bit values, `rop.synthesize` routes to the fastcall frame when the target is
+  x64, `rop.verify` treats slots as QWORDs, and Python export uses `<Q`.
+  `rop.setup` (multi-register packing) declines on x64 with a pointer to the
+  fastcall path instead of emitting a 32-bit chain.
+- Fixed `parseAddress` in the rp++ provider truncating gadget addresses above 32
+  bits (`>>> 0`), which broke x64 corpus import.
+
 ### 2026-11-27 - Help redesign, gadget analysis, chain editing, and IAT scanning
 
 - Added `help("workflow")` / `help("guide")` — a step-by-step exploit pipeline guide
