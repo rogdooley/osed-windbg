@@ -4,6 +4,7 @@ import { getPointerSize, readMemory, tryReadMemory } from "../core/memory";
 import { scanPattern } from "../core/scan_engine";
 import { knownPatternsForPointerSize, type GadgetPattern, validateInstructionCandidateForPointerSize } from "../logic/instruction_validation";
 import { buildRopIndexFromSequences, retImmBytes } from "../rop";
+import { archForPointerSize } from "../semantics/registers";
 import { parseInstruction } from "../semantics";
 import { SEMANTIC_SCHEMA_VERSION, type InstructionSequence, type InstructionSequenceSource, type Provenance } from "../semantics/types";
 import { findModuleByAddress, listModulesWithMitigations } from "./modules";
@@ -60,12 +61,14 @@ function validationPass(flags: ValidationFlags): boolean {
   return flags.decoded && Boolean(flags.mnemonicMatch) && flags.executable;
 }
 
-function addressBadcharFree(address: bigint, badchars: number[]): boolean {
+function addressBadcharFree(address: bigint, badchars: number[], pointerSize: 4 | 8 = 4): boolean {
   if (badchars.length === 0) return true;
   const bad = new Set(badchars.map((b) => b & 0xff));
-  const n = Number(address & BigInt(0xffffffff)) >>> 0;
-  for (let i = 0; i < 4; i++) {
-    if (bad.has((n >>> (i * 8)) & 0xff)) return false;
+  const byteMask = BigInt(0xff);
+  // Check every byte of the pointer (4 on x86, 8 on x64) — a badchar in the high
+  // dword of an x64 gadget address is just as fatal as one in the low dword.
+  for (let i = 0; i < pointerSize; i++) {
+    if (bad.has(Number((address >> BigInt(i * 8)) & byteMask))) return false;
   }
   return true;
 }
@@ -160,7 +163,9 @@ function buildSequenceFromHit(hit: ValidatedPatternHit): InstructionSequence {
   const provenance: Provenance = {
     module: moduleInfo?.name,
     section: moduleInfo ? ".text" : undefined,
-    virtualAddress: Number(hit.address & BigInt(0xffffffff)),
+    // Keep the full address — user-mode x64 VAs fit in a JS number (< 2^53).
+    // The old `& 0xffffffff` truncated every x64 gadget address.
+    virtualAddress: Number(hit.address),
     fileOffset: undefined,
     executable: "EXACT",
     writable: "UNKNOWN",
@@ -203,7 +208,7 @@ function runSemanticRopSuggest(options: RopSuggestOptions): CommandResult {
     };
   }
 
-  const index = buildRopIndexFromSequences(allHits.map((hit) => buildSequenceFromHit(hit)));
+  const index = buildRopIndexFromSequences(allHits.map((hit) => buildSequenceFromHit(hit)), archForPointerSize(pointerSize));
   let gadgets = [...index.gadgets].sort((left, right) => {
     if (left.score !== right.score) {
       return right.score - left.score;
@@ -219,7 +224,7 @@ function runSemanticRopSuggest(options: RopSuggestOptions): CommandResult {
     const before = gadgets.length;
     gadgets = gadgets.filter((gadget) => {
       const addr = gadget.locations[0]?.virtualAddress;
-      return addr === undefined || addressBadcharFree(BigInt(addr), options.badchars);
+      return addr === undefined || addressBadcharFree(BigInt(addr), options.badchars, pointerSize);
     });
     badcharFiltered = before - gadgets.length;
   }
@@ -396,7 +401,7 @@ export function createRopCommands(): Command[] {
       let badcharFiltered = 0;
       if (badchars.length > 0) {
         const before = hits.length;
-        hits = hits.filter((hit) => addressBadcharFree(hit, badchars));
+        hits = hits.filter((hit) => addressBadcharFree(hit, badchars, getPointerSize()));
         badcharFiltered = before - hits.length;
       }
 
@@ -465,9 +470,9 @@ export function createRopCommands(): Command[] {
     execute(options: Record<string, unknown>): CommandResult {
       const scanOptions = normalizeRopSuggest(options);
       if (scanOptions.engine === "semantic") {
-        if (getPointerSize() === 8) {
-          return runLegacyRopSuggest(scanOptions, ["Semantic ROP backend is currently x86-only; used x64 byte-pattern scanner instead."]);
-        }
+        // The semantic backend is now architecture-aware (REX-aware discovery,
+        // arch-threaded capability index, full-width addresses), so it runs on
+        // x64 too — no more x86-only fallback.
         return runSemanticRopSuggest(scanOptions);
       }
 
@@ -512,7 +517,7 @@ export function createRopCommands(): Command[] {
       const groups = new Map<number, Group>();
 
       for (const hit of scan.hits) {
-        if (badchars.length > 0 && !addressBadcharFree(hit, badchars)) continue;
+        if (badchars.length > 0 && !addressBadcharFree(hit, badchars, pointerSize)) continue;
         const bytes = tryReadMemory(hit, 3);
         if (!bytes || bytes.length < 3 || bytes[0] !== 0xc2) continue;
         const n = bytes[1] | (bytes[2] << 8);
@@ -601,7 +606,7 @@ export function createRopCommands(): Command[] {
       const scan8 = scanPattern({ module: moduleFilter, executableOnly, maxResults: 200, chunkSize }, Uint8Array.from([0x83, 0xc4]));
       warnings.push(...scan8.warnings.map((w) => `${w.region}: ${w.message}`));
       for (const hit of scan8.hits) {
-        if (badchars.length > 0 && !addressBadcharFree(hit, badchars)) continue;
+        if (badchars.length > 0 && !addressBadcharFree(hit, badchars, pointerSize)) continue;
         const bytes = tryReadMemory(hit, 4);
         if (!bytes || bytes.length < 4 || bytes[0] !== 0x83 || bytes[1] !== 0xc4 || bytes[3] !== 0xc3) continue;
         const n = bytes[2];
@@ -614,7 +619,7 @@ export function createRopCommands(): Command[] {
       const scan32 = scanPattern({ module: moduleFilter, executableOnly, maxResults: 200, chunkSize }, Uint8Array.from([0x81, 0xc4]));
       warnings.push(...scan32.warnings.map((w) => `${w.region}: ${w.message}`));
       for (const hit of scan32.hits) {
-        if (badchars.length > 0 && !addressBadcharFree(hit, badchars)) continue;
+        if (badchars.length > 0 && !addressBadcharFree(hit, badchars, pointerSize)) continue;
         const bytes = tryReadMemory(hit, 7);
         if (!bytes || bytes.length < 7 || bytes[0] !== 0x81 || bytes[1] !== 0xc4 || bytes[6] !== 0xc3) continue;
         const n = bytes[2] | (bytes[3] << 8) | (bytes[4] << 16) | (bytes[5] << 24);

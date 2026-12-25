@@ -4,6 +4,7 @@ import { getPointerSize, readMemory } from "../core/memory";
 import { scanPattern } from "../core/scan_engine";
 import { validateInstructionCandidateForPointerSize } from "../logic/instruction_validation";
 import { buildCapabilityIndex, buildRopIndexFromSequences } from "../rop";
+import { archForPointerSize } from "../semantics/registers";
 import { parseInstruction } from "../semantics";
 import { SEMANTIC_SCHEMA_VERSION, type InstructionSequence, type InstructionSequenceSource, type Provenance } from "../semantics/types";
 import { findModuleByAddress } from "./modules";
@@ -48,7 +49,9 @@ function buildSequence(address: bigint, sequence: string): InstructionSequence {
   const provenance: Provenance = {
     module: moduleInfo?.name,
     section: moduleInfo ? ".text" : undefined,
-    virtualAddress: Number(address & BigInt(0xffffffff)),
+    // Keep the full address — x64 stack-pivot VAs exceed 32 bits. The old
+    // `& 0xffffffff` truncated every x64 pivot address.
+    virtualAddress: Number(address),
     fileOffset: undefined,
     executable: "EXACT",
     writable: "UNKNOWN",
@@ -129,7 +132,7 @@ export function createPivotCommand(): Command {
             }))
             .sort((left, right) => (left.address < right.address ? -1 : 1))
             .slice(0, Math.min((options.maxResults as number | undefined) ?? 50, 200))
-        : buildCapabilityIndex(buildRopIndexFromSequences(sequenceHits))
+        : buildCapabilityIndex(buildRopIndexFromSequences(sequenceHits, archForPointerSize(pointerSize)))
             .query({
               capability: "STACK_PIVOT",
               executableOnly: true,

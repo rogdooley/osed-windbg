@@ -29,6 +29,12 @@ first appeared or materially changed; they are not package release dates.
   fastcall path instead of emitting a 32-bit chain.
 - Fixed `parseAddress` in the rp++ provider truncating gadget addresses above 32
   bits (`>>> 0`), which broke x64 corpus import.
+- Live-scan x64 addresses: `rop_suggest(..., "semantic")` now runs on x64
+  (removed the x86-only fallback) with REX-aware discovery, the x64 register
+  model, full 64-bit gadget addresses, and badchar filtering across all 8
+  address bytes; the stack-pivot scanner's synthetic sequences keep full x64
+  VAs too. (`scan_engine` PE section-header reads stay 32-bit RVAs — correct in
+  PE32/PE32+ — and cyclic-pattern offset matching still uses 4 pattern bytes.)
 
 ### 2026-11-27 - Help redesign, gadget analysis, chain editing, and IAT scanning
 

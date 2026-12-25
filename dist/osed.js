@@ -10515,12 +10515,12 @@ var osed_bundle = (() => {
   function validationPass(flags) {
     return flags.decoded && Boolean(flags.mnemonicMatch) && flags.executable;
   }
-  function addressBadcharFree2(address, badchars) {
+  function addressBadcharFree2(address, badchars, pointerSize = 4) {
     if (badchars.length === 0) return true;
     const bad = new Set(badchars.map((b) => b & 255));
-    const n = Number(address & BigInt(4294967295)) >>> 0;
-    for (let i = 0; i < 4; i++) {
-      if (bad.has(n >>> i * 8 & 255)) return false;
+    const byteMask = BigInt(255);
+    for (let i = 0; i < pointerSize; i++) {
+      if (bad.has(Number(address >> BigInt(i * 8) & byteMask))) return false;
     }
     return true;
   }
@@ -10602,7 +10602,9 @@ var osed_bundle = (() => {
     const provenance2 = {
       module: moduleInfo == null ? void 0 : moduleInfo.name,
       section: moduleInfo ? ".text" : void 0,
-      virtualAddress: Number(hit.address & BigInt(4294967295)),
+      // Keep the full address — user-mode x64 VAs fit in a JS number (< 2^53).
+      // The old `& 0xffffffff` truncated every x64 gadget address.
+      virtualAddress: Number(hit.address),
       fileOffset: void 0,
       executable: "EXACT",
       writable: "UNKNOWN",
@@ -10642,7 +10644,7 @@ var osed_bundle = (() => {
         stoppedEarly: combinedStats.stoppedEarly + ((_j = (_i = result3.stats) == null ? void 0 : _i.stoppedEarly) != null ? _j : 0)
       };
     }
-    const index = buildRopIndexFromSequences(allHits.map((hit) => buildSequenceFromHit(hit)));
+    const index = buildRopIndexFromSequences(allHits.map((hit) => buildSequenceFromHit(hit)), archForPointerSize(pointerSize));
     let gadgets = [...index.gadgets].sort((left, right) => {
       var _a2, _b2, _c2, _d2;
       if (left.score !== right.score) {
@@ -10658,7 +10660,7 @@ var osed_bundle = (() => {
       gadgets = gadgets.filter((gadget) => {
         var _a2;
         const addr = (_a2 = gadget.locations[0]) == null ? void 0 : _a2.virtualAddress;
-        return addr === void 0 || addressBadcharFree2(BigInt(addr), options.badchars);
+        return addr === void 0 || addressBadcharFree2(BigInt(addr), options.badchars, pointerSize);
       });
       badcharFiltered = before - gadgets.length;
     }
@@ -10823,7 +10825,7 @@ var osed_bundle = (() => {
         let badcharFiltered = 0;
         if (badchars.length > 0) {
           const before = hits.length;
-          hits = hits.filter((hit) => addressBadcharFree2(hit, badchars));
+          hits = hits.filter((hit) => addressBadcharFree2(hit, badchars, getPointerSize()));
           badcharFiltered = before - hits.length;
         }
         const pointerSize = getPointerSize();
@@ -10886,9 +10888,6 @@ var osed_bundle = (() => {
       execute(options) {
         const scanOptions = normalizeRopSuggest(options);
         if (scanOptions.engine === "semantic") {
-          if (getPointerSize() === 8) {
-            return runLegacyRopSuggest(scanOptions, ["Semantic ROP backend is currently x86-only; used x64 byte-pattern scanner instead."]);
-          }
           return runSemanticRopSuggest(scanOptions);
         }
         return runLegacyRopSuggest(scanOptions);
@@ -10925,7 +10924,7 @@ var osed_bundle = (() => {
         const warnings = [...scan.warnings.map((w) => `${w.region}: ${w.message}`)];
         const groups = /* @__PURE__ */ new Map();
         for (const hit of scan.hits) {
-          if (badchars.length > 0 && !addressBadcharFree2(hit, badchars)) continue;
+          if (badchars.length > 0 && !addressBadcharFree2(hit, badchars, pointerSize)) continue;
           const bytes = tryReadMemory(hit, 3);
           if (!bytes || bytes.length < 3 || bytes[0] !== 194) continue;
           const n = bytes[1] | bytes[2] << 8;
@@ -11002,7 +11001,7 @@ var osed_bundle = (() => {
         const scan8 = scanPattern({ module: moduleFilter, executableOnly, maxResults: 200, chunkSize }, Uint8Array.from([131, 196]));
         warnings.push(...scan8.warnings.map((w) => `${w.region}: ${w.message}`));
         for (const hit of scan8.hits) {
-          if (badchars.length > 0 && !addressBadcharFree2(hit, badchars)) continue;
+          if (badchars.length > 0 && !addressBadcharFree2(hit, badchars, pointerSize)) continue;
           const bytes = tryReadMemory(hit, 4);
           if (!bytes || bytes.length < 4 || bytes[0] !== 131 || bytes[1] !== 196 || bytes[3] !== 195) continue;
           const n = bytes[2];
@@ -11017,7 +11016,7 @@ var osed_bundle = (() => {
         const scan32 = scanPattern({ module: moduleFilter, executableOnly, maxResults: 200, chunkSize }, Uint8Array.from([129, 196]));
         warnings.push(...scan32.warnings.map((w) => `${w.region}: ${w.message}`));
         for (const hit of scan32.hits) {
-          if (badchars.length > 0 && !addressBadcharFree2(hit, badchars)) continue;
+          if (badchars.length > 0 && !addressBadcharFree2(hit, badchars, pointerSize)) continue;
           const bytes = tryReadMemory(hit, 7);
           if (!bytes || bytes.length < 7 || bytes[0] !== 129 || bytes[1] !== 196 || bytes[6] !== 195) continue;
           const n = bytes[2] | bytes[3] << 8 | bytes[4] << 16 | bytes[5] << 24;
@@ -11100,7 +11099,9 @@ var osed_bundle = (() => {
     const provenance2 = {
       module: moduleInfo == null ? void 0 : moduleInfo.name,
       section: moduleInfo ? ".text" : void 0,
-      virtualAddress: Number(address & BigInt(4294967295)),
+      // Keep the full address — x64 stack-pivot VAs exceed 32 bits. The old
+      // `& 0xffffffff` truncated every x64 pivot address.
+      virtualAddress: Number(address),
       fileOffset: void 0,
       executable: "EXACT",
       writable: "UNKNOWN",
@@ -11170,7 +11171,7 @@ var osed_bundle = (() => {
           sequence: detail.sequence,
           offset: `0x${address.toString(16).toUpperCase()}`,
           flags: detail.flags
-        })).sort((left, right) => left.address < right.address ? -1 : 1).slice(0, Math.min((_c = options.maxResults) != null ? _c : 50, 200)) : buildCapabilityIndex(buildRopIndexFromSequences(sequenceHits)).query({
+        })).sort((left, right) => left.address < right.address ? -1 : 1).slice(0, Math.min((_c = options.maxResults) != null ? _c : 50, 200)) : buildCapabilityIndex(buildRopIndexFromSequences(sequenceHits, archForPointerSize(pointerSize))).query({
           capability: "STACK_PIVOT",
           executableOnly: true
         }).map((gadget) => {
@@ -11835,10 +11836,10 @@ var osed_bundle = (() => {
         value = true ? "1.0.4" : globalThis[key2];
         break;
       case "__OSED_BUILD_TIME__":
-        value = true ? "2026-12-25T22:01:06.004Z" : globalThis[key2];
+        value = true ? "2026-12-25T22:57:51.637Z" : globalThis[key2];
         break;
       case "__OSED_GIT_COMMIT__":
-        value = true ? "e8ea06120e69" : globalThis[key2];
+        value = true ? "94e1052f5059" : globalThis[key2];
         break;
     }
     return typeof value === "string" && value.length > 0 ? value : fallback;
