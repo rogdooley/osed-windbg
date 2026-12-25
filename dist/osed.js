@@ -11453,10 +11453,10 @@ var osed_bundle = (() => {
         value = true ? "1.0.4" : globalThis[key2];
         break;
       case "__OSED_BUILD_TIME__":
-        value = true ? "2026-12-25T19:32:09.994Z" : globalThis[key2];
+        value = true ? "2026-12-25T20:10:53.239Z" : globalThis[key2];
         break;
       case "__OSED_GIT_COMMIT__":
-        value = true ? "05e1f623af9c" : globalThis[key2];
+        value = true ? "2c2784832fdb" : globalThis[key2];
         break;
     }
     return typeof value === "string" && value.length > 0 ? value : fallback;
@@ -15804,6 +15804,228 @@ var osed_bundle = (() => {
       iat_ptr: (module, symbol) => wantsHelp(module) ? helperHelp("sc.iat_ptr") : renderAndReturn("sc.iat_ptr", helper.iat_ptr(module, symbol)),
       api_plan: (target, badchars = []) => helper.apiPlan(target, badchars)
     };
+  }
+
+  // src/commands/invocation.ts
+  function parseScanLivePositionalArgs(args) {
+    const result3 = { module: args[0] };
+    result3.badchars = parseHexByteList(args[1]);
+    if (typeof args[2] === "number") {
+      result3.maxPerPattern = args[2];
+      result3.append = args[3];
+      result3.maxInstructionsPerGadget = args[4];
+    } else {
+      result3.append = args[2];
+      result3.maxPerPattern = args[3];
+      result3.maxInstructionsPerGadget = args[4];
+    }
+    result3.maxBackwardGadgets = args[5];
+    return result3;
+  }
+  function isPlainObject(value) {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  }
+  function parseRegisterList(value) {
+    const raw = Array.isArray(value) ? value.map((v) => String(v)) : typeof value === "string" ? value.split(/[,\s]+/) : [];
+    return raw.map((r) => r.trim().toLowerCase()).filter((r) => r.length > 0);
+  }
+  function parseRegisterTargets(value) {
+    const targets = {};
+    if (isPlainObject(value)) {
+      for (const [key2, raw] of Object.entries(value)) {
+        const n = Number(raw);
+        if (Number.isFinite(n)) targets[key2.trim().toLowerCase()] = n >>> 0;
+      }
+      return targets;
+    }
+    if (typeof value === "string") {
+      for (const pair of value.split(/[\s,;]+/).filter((p) => p.length > 0)) {
+        const match = /^([a-zA-Z]+)\s*[=:]\s*(.+)$/.exec(pair);
+        if (!match) continue;
+        const reg = match[1].trim().toLowerCase();
+        const raw = match[2].trim();
+        const n = /^0x[0-9a-fA-F]+$/.test(raw) ? parseInt(raw, 16) : Number(raw);
+        if (Number.isFinite(n)) targets[reg] = n >>> 0;
+      }
+    }
+    return targets;
+  }
+  function parseHexByteList(value) {
+    if (Array.isArray(value)) {
+      return value;
+    }
+    if (typeof value !== "string") {
+      return value;
+    }
+    const tokens = value.split(/[,\s]+/).filter((token) => token.length > 0);
+    if (tokens.length === 0) {
+      return [];
+    }
+    const parsed = [];
+    for (const token of tokens) {
+      if (/^[0-9a-fA-F]{2}$/.test(token)) {
+        parsed.push(parseInt(token, 16));
+        continue;
+      }
+      if (/^[0-9a-fA-F]+$/.test(token) && token.length % 2 === 0) {
+        for (let i = 0; i < token.length; i += 2) {
+          parsed.push(parseInt(token.slice(i, i + 2), 16));
+        }
+        continue;
+      }
+      return value;
+    }
+    return parsed;
+  }
+  function normalizeInvocation(commandName, args) {
+    if (args.length === 0 || args.length === 1 && args[0] === void 0) {
+      return {};
+    }
+    if (args.length === 1 && isPlainObject(args[0])) {
+      return args[0];
+    }
+    switch (commandName) {
+      case "help":
+        return { command: args[0], mode: args[1] };
+      case "pattern_create":
+        return { length: args[0], type: args[1] };
+      case "pattern_offset":
+        return { value: args[0], type: args[1] };
+      case "badchars":
+        return { address: args[0], exclude: parseHexByteList(args[1]) };
+      case "badchar_array":
+        return { exclude: parseHexByteList(args[0]) };
+      case "badchar_find":
+        return {
+          address: args[0],
+          exclude: parseHexByteList(args[1]),
+          windowBytes: args[2],
+          minRun: args[3]
+        };
+      case "egghunter":
+        return { tag: args[0], mode: args[1], wow64: args[2], badchars: parseHexByteList(args[3]) };
+      case "exploit":
+        return { mode: args[0], tag: args[1], offset: args[2], address: args[3] };
+      case "modules":
+        return { filter: args[0] };
+      case "code_caves":
+        return { module: args[0], minSize: args[1], maxResults: args[2], badChars: args[3], capability: args[4] };
+      case "math":
+        return { value: args[0], bits: args[1] };
+      case "str_read":
+        return { address: args[0], max: args[1], encoding: args[2] };
+      case "str_find":
+        return { text: args[0], module: args[1], encoding: args[2], maxResults: args[3] };
+      case "str_refs":
+        return { target: args[0], module: args[1], encoding: args[2], maxResults: args[3] };
+      case "str_bytes":
+        return { text: args[0], encoding: args[1], terminator: args[2], exclude: parseHexByteList(args[3]) };
+      case "rop":
+      case "rop_suggest":
+      case "pivots":
+      case "retn":
+      case "add_esp":
+        return commandName === "rop_suggest" ? {
+          module: args[0],
+          maxResults: args[1],
+          executableOnly: args[2],
+          mode: args[3],
+          engine: args[4]
+        } : {
+          module: args[0],
+          maxResults: args[1],
+          executableOnly: args[2],
+          mode: args[3]
+        };
+      case "nop":
+        return { length: args[0], byte: args[1] };
+      case "rop_template":
+        return { api: args[0], module: args[1] };
+      case "fmt_build":
+        return {
+          writes: [{ addr: args[0], value: args[1] }],
+          argIndex: args[2],
+          width: args[3],
+          exclude: parseHexByteList(args[4]),
+          prefix: args[5]
+        };
+      case "fmt_offset":
+        return { marker: args[0], count: args[1], firstArg: args[2] };
+      case "fmt_inspect":
+        return { family: args[0], formatArgOffset: args[1], max: args[2] };
+      case "encode":
+        return {
+          shellcode: args[0],
+          exclude: parseHexByteList(args[1]),
+          key: args[2]
+        };
+      case "find_bytes":
+        return {
+          module: args[0],
+          bytes: parseHexByteList(args[1]),
+          maxResults: args[2],
+          executableOnly: args[3],
+          mode: args[4]
+        };
+      case "find_stack_bytes":
+        return {
+          bytes: parseHexByteList(args[0]),
+          maxResults: args[1],
+          stackBytes: args[2],
+          mode: args[3]
+        };
+      case "find_mem_bytes":
+        return {
+          address: args[0],
+          length: args[1],
+          bytes: parseHexByteList(args[2]),
+          maxResults: args[3]
+        };
+      case "find_ptr":
+        return {
+          instruction: args[0],
+          module: args[1],
+          badchars: parseHexByteList(args[2]),
+          maxResults: args[3],
+          executableOnly: args[4]
+        };
+      case "reload":
+      case "seh":
+        return {};
+      case "seh_ppr":
+        return {
+          module: args[0],
+          exclude: parseHexByteList(args[1]),
+          maxResults: args[2],
+          executableOnly: args[3],
+          mode: args[4]
+        };
+      case "stackmap":
+        return {
+          depth: args[0],
+          patternLength: args[1]
+        };
+      case "triage":
+        return {
+          patternLength: args[0],
+          badchars: parseHexByteList(args[1]),
+          module: args[2],
+          stackBytes: args[3]
+        };
+      case "memory":
+      case "landing":
+        return { address: args[0] };
+      case "leak_classify":
+        return { value: args[0] };
+      case "leak_scan":
+        return { address: args[0], length: args[1] };
+      case "leak_analyze":
+        return { text: args[0] };
+      case "leak_base":
+        return { pointer: args[0], rva: args[1] };
+      default:
+        return { value: args[0] };
+    }
   }
 
   // src/core/backward_scanner.ts
@@ -21255,226 +21477,6 @@ var osed_bundle = (() => {
       return lastResult == null ? void 0 : lastResult.findings[0];
     };
     return api;
-  }
-  function parseScanLivePositionalArgs(args) {
-    const result3 = { module: args[0] };
-    result3.badchars = parseHexByteList(args[1]);
-    if (typeof args[2] === "number") {
-      result3.maxPerPattern = args[2];
-      result3.append = args[3];
-      result3.maxInstructionsPerGadget = args[4];
-    } else {
-      result3.append = args[2];
-      result3.maxPerPattern = args[3];
-      result3.maxInstructionsPerGadget = args[4];
-    }
-    result3.maxBackwardGadgets = args[5];
-    return result3;
-  }
-  function isPlainObject(value) {
-    return typeof value === "object" && value !== null && !Array.isArray(value);
-  }
-  function parseRegisterList(value) {
-    const raw = Array.isArray(value) ? value.map((v) => String(v)) : typeof value === "string" ? value.split(/[,\s]+/) : [];
-    return raw.map((r) => r.trim().toLowerCase()).filter((r) => r.length > 0);
-  }
-  function parseRegisterTargets(value) {
-    const targets = {};
-    if (isPlainObject(value)) {
-      for (const [key2, raw] of Object.entries(value)) {
-        const n = Number(raw);
-        if (Number.isFinite(n)) targets[key2.trim().toLowerCase()] = n >>> 0;
-      }
-      return targets;
-    }
-    if (typeof value === "string") {
-      for (const pair of value.split(/[\s,;]+/).filter((p) => p.length > 0)) {
-        const match = /^([a-zA-Z]+)\s*[=:]\s*(.+)$/.exec(pair);
-        if (!match) continue;
-        const reg = match[1].trim().toLowerCase();
-        const raw = match[2].trim();
-        const n = /^0x[0-9a-fA-F]+$/.test(raw) ? parseInt(raw, 16) : Number(raw);
-        if (Number.isFinite(n)) targets[reg] = n >>> 0;
-      }
-    }
-    return targets;
-  }
-  function parseHexByteList(value) {
-    if (Array.isArray(value)) {
-      return value;
-    }
-    if (typeof value !== "string") {
-      return value;
-    }
-    const tokens = value.split(/[,\s]+/).filter((token) => token.length > 0);
-    if (tokens.length === 0) {
-      return [];
-    }
-    const parsed = [];
-    for (const token of tokens) {
-      if (/^[0-9a-fA-F]{2}$/.test(token)) {
-        parsed.push(parseInt(token, 16));
-        continue;
-      }
-      if (/^[0-9a-fA-F]+$/.test(token) && token.length % 2 === 0) {
-        for (let i = 0; i < token.length; i += 2) {
-          parsed.push(parseInt(token.slice(i, i + 2), 16));
-        }
-        continue;
-      }
-      return value;
-    }
-    return parsed;
-  }
-  function normalizeInvocation(commandName, args) {
-    if (args.length === 0 || args.length === 1 && args[0] === void 0) {
-      return {};
-    }
-    if (args.length === 1 && isPlainObject(args[0])) {
-      return args[0];
-    }
-    switch (commandName) {
-      case "help":
-        return { command: args[0], mode: args[1] };
-      case "pattern_create":
-        return { length: args[0], type: args[1] };
-      case "pattern_offset":
-        return { value: args[0], type: args[1] };
-      case "badchars":
-        return { address: args[0], exclude: parseHexByteList(args[1]) };
-      case "badchar_array":
-        return { exclude: parseHexByteList(args[0]) };
-      case "badchar_find":
-        return {
-          address: args[0],
-          exclude: parseHexByteList(args[1]),
-          windowBytes: args[2],
-          minRun: args[3]
-        };
-      case "egghunter":
-        return { tag: args[0], mode: args[1], wow64: args[2], badchars: parseHexByteList(args[3]) };
-      case "exploit":
-        return { mode: args[0], tag: args[1], offset: args[2], address: args[3] };
-      case "modules":
-        return { filter: args[0] };
-      case "code_caves":
-        return { module: args[0], minSize: args[1], maxResults: args[2], badChars: args[3], capability: args[4] };
-      case "math":
-        return { value: args[0], bits: args[1] };
-      case "str_read":
-        return { address: args[0], max: args[1], encoding: args[2] };
-      case "str_find":
-        return { text: args[0], module: args[1], encoding: args[2], maxResults: args[3] };
-      case "str_refs":
-        return { target: args[0], module: args[1], encoding: args[2], maxResults: args[3] };
-      case "str_bytes":
-        return { text: args[0], encoding: args[1], terminator: args[2], exclude: parseHexByteList(args[3]) };
-      case "rop":
-      case "rop_suggest":
-      case "pivots":
-      case "retn":
-      case "add_esp":
-        return commandName === "rop_suggest" ? {
-          module: args[0],
-          maxResults: args[1],
-          executableOnly: args[2],
-          mode: args[3],
-          engine: args[4]
-        } : {
-          module: args[0],
-          maxResults: args[1],
-          executableOnly: args[2],
-          mode: args[3]
-        };
-      case "nop":
-        return { length: args[0], byte: args[1] };
-      case "rop_template":
-        return { api: args[0], module: args[1] };
-      case "fmt_build":
-        return {
-          writes: [{ addr: args[0], value: args[1] }],
-          argIndex: args[2],
-          width: args[3],
-          exclude: parseHexByteList(args[4]),
-          prefix: args[5]
-        };
-      case "fmt_offset":
-        return { marker: args[0], count: args[1], firstArg: args[2] };
-      case "fmt_inspect":
-        return { family: args[0], formatArgOffset: args[1], max: args[2] };
-      case "encode":
-        return {
-          shellcode: args[0],
-          exclude: parseHexByteList(args[1]),
-          key: args[2]
-        };
-      case "find_bytes":
-        return {
-          module: args[0],
-          bytes: parseHexByteList(args[1]),
-          maxResults: args[2],
-          executableOnly: args[3],
-          mode: args[4]
-        };
-      case "find_stack_bytes":
-        return {
-          bytes: parseHexByteList(args[0]),
-          maxResults: args[1],
-          stackBytes: args[2],
-          mode: args[3]
-        };
-      case "find_mem_bytes":
-        return {
-          address: args[0],
-          length: args[1],
-          bytes: parseHexByteList(args[2]),
-          maxResults: args[3]
-        };
-      case "find_ptr":
-        return {
-          instruction: args[0],
-          module: args[1],
-          badchars: parseHexByteList(args[2]),
-          maxResults: args[3],
-          executableOnly: args[4]
-        };
-      case "reload":
-      case "seh":
-        return {};
-      case "seh_ppr":
-        return {
-          module: args[0],
-          exclude: parseHexByteList(args[1]),
-          maxResults: args[2],
-          executableOnly: args[3],
-          mode: args[4]
-        };
-      case "stackmap":
-        return {
-          depth: args[0],
-          patternLength: args[1]
-        };
-      case "triage":
-        return {
-          patternLength: args[0],
-          badchars: parseHexByteList(args[1]),
-          module: args[2],
-          stackBytes: args[3]
-        };
-      case "memory":
-      case "landing":
-        return { address: args[0] };
-      case "leak_classify":
-        return { value: args[0] };
-      case "leak_scan":
-        return { address: args[0], length: args[1] };
-      case "leak_analyze":
-        return { text: args[0] };
-      case "leak_base":
-        return { pointer: args[0], rva: args[1] };
-      default:
-        return { value: args[0] };
-    }
   }
   function initialize() {
     currentRopCorpus = void 0;
