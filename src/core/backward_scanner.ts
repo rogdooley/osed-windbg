@@ -1,5 +1,6 @@
 import { tryReadMemory, getPointerSize } from "./memory";
 import { forEachSection, ScanOptions, ModuleSection } from "./scan_engine";
+import type { Arch } from "../semantics/registers";
 
 export interface BackwardScanOptions {
   module?: string;
@@ -17,6 +18,43 @@ export interface DecodedGadget {
 
 const REG_NAMES = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
 const BYTE_REG_NAMES = ["al", "cl", "dl", "bl", "ah", "ch", "dh", "bh"];
+
+// x64 register tables indexed 0..15 (REX.R/X/B extend the 3-bit fields).
+const REG64 = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+const REG32_X64 = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d"];
+// With any REX prefix present, indices 4..7 are spl/bpl/sil/dil (not ah/ch/dh/bh).
+const BYTE_REG_X64_REX = ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b"];
+const BYTE_REG_X64_NOREX = ["al", "cl", "dl", "bl", "ah", "ch", "dh", "bh"];
+
+// Decoding context: architecture plus the decoded REX bits for the current
+// instruction. x86 always uses X86_CTX (no REX), so every x86 decode path is
+// byte-identical to before.
+interface DecodeCtx {
+  arch: Arch;
+  rexW: boolean;
+  rexR: boolean;
+  rexX: boolean;
+  rexB: boolean;
+  rexPresent: boolean;
+}
+
+const X86_CTX: DecodeCtx = { arch: "x86", rexW: false, rexR: false, rexX: false, rexB: false, rexPresent: false };
+
+// General-purpose register name for an (already REX-extended) index and width.
+function gpReg(index: number, width: 8 | 32 | 64, ctx: DecodeCtx): string | undefined {
+  if (ctx.arch !== "x64") {
+    return (width === 8 ? BYTE_REG_NAMES : REG_NAMES)[index];
+  }
+  if (width === 64) return REG64[index];
+  if (width === 8) return (ctx.rexPresent ? BYTE_REG_X64_REX : BYTE_REG_X64_NOREX)[index];
+  return REG32_X64[index];
+}
+
+// Base/index register names in a memory operand use the address size: 64-bit
+// registers on x64, 32-bit on x86.
+function addrReg(index: number, ctx: DecodeCtx): string {
+  return ctx.arch === "x64" ? REG64[index] : REG_NAMES[index];
+}
 
 interface DecodedInsn {
   length: number;
@@ -98,13 +136,13 @@ function formatDisplacement(value: number): string {
 // Decode the complete x86 ModRM addressing family once.  Consumers choose
 // whether a decoded memory operand has semantics they can model; decoding a
 // byte sequence must not depend on a particular gadget pattern.
-function decodeModRM(bytes: Uint8Array, offset: number, width: 8 | 32 = 32): DecodedModRM | undefined {
+function decodeModRM(bytes: Uint8Array, offset: number, width: 8 | 32 | 64 = 32, ctx: DecodeCtx = X86_CTX): DecodedModRM | undefined {
   if (offset >= bytes.length) return undefined;
   const modrm = bytes[offset];
   const mod = modrm >> 6;
-  const reg = (modrm >> 3) & 7;
-  const rm = modrm & 7;
-  if (mod === 3) return { reg, rm, length: 1 };
+  const reg = ((modrm >> 3) & 7) | (ctx.rexR ? 8 : 0);
+  const rmField = modrm & 7;
+  if (mod === 3) return { reg, rm: rmField | (ctx.rexB ? 8 : 0), length: 1 };
 
   let cursor = offset + 1;
   let base: string | undefined;
@@ -113,14 +151,15 @@ function decodeModRM(bytes: Uint8Array, offset: number, width: 8 | 32 = 32): Dec
   let displacement = 0;
   let hasDisplacement = false;
 
-  if (rm === 4) {
+  if (rmField === 4) {
     if (cursor >= bytes.length) return undefined;
     const sib = bytes[cursor++];
     scale = 1 << (sib >> 6);
     const indexId = (sib >> 3) & 7;
     const baseId = sib & 7;
-    if (indexId !== 4) index = REG_NAMES[indexId];
-    if (!(mod === 0 && baseId === 5)) base = REG_NAMES[baseId];
+    // Index field 4 with no REX.X means "no index"; REX.X makes it r12.
+    if (indexId !== 4 || ctx.rexX) index = addrReg(indexId | (ctx.rexX ? 8 : 0), ctx);
+    if (!(mod === 0 && baseId === 5)) base = addrReg(baseId | (ctx.rexB ? 8 : 0), ctx);
     if (mod === 0 && baseId === 5) {
       const value = signedDword(bytes, cursor);
       if (value === undefined) return undefined;
@@ -128,14 +167,16 @@ function decodeModRM(bytes: Uint8Array, offset: number, width: 8 | 32 = 32): Dec
       hasDisplacement = true;
       cursor += 4;
     }
-  } else if (mod === 0 && rm === 5) {
+  } else if (mod === 0 && rmField === 5) {
     const value = signedDword(bytes, cursor);
     if (value === undefined) return undefined;
     displacement = value;
     hasDisplacement = true;
     cursor += 4;
+    // In 64-bit mode this encoding is RIP-relative, not an absolute disp32.
+    if (ctx.arch === "x64") base = "rip";
   } else {
-    base = REG_NAMES[rm];
+    base = addrReg(rmField | (ctx.rexB ? 8 : 0), ctx);
   }
 
   if (mod === 1) {
@@ -158,21 +199,66 @@ function decodeModRM(bytes: Uint8Array, offset: number, width: 8 | 32 = 32): Dec
     if (!expression) expression = formatHex(displacement);
     else expression += formatDisplacement(displacement);
   }
-  return { reg, memory: `${width === 8 ? "byte" : "dword"} [${expression}]`, length: cursor - offset };
+  const sizeLabel = width === 8 ? "byte" : width === 64 ? "qword" : "dword";
+  return { reg, memory: `${sizeLabel} [${expression}]`, length: cursor - offset };
 }
 
-export function tryDecodeInsn(bytes: Uint8Array, offset: number): DecodedInsn | undefined {
+export function tryDecodeInsn(bytes: Uint8Array, offset: number, arch: Arch = "x86"): DecodedInsn | undefined {
+  if (offset >= bytes.length) return undefined;
+
+  // On x64, consume a single optional REX prefix (0x40–0x4f) before the opcode.
+  let opcodeOffset = offset;
+  let ctx: DecodeCtx = X86_CTX;
+  if (arch === "x64") {
+    const pfx = bytes[opcodeOffset];
+    if (pfx >= 0x40 && pfx <= 0x4f) {
+      opcodeOffset += 1;
+      if (opcodeOffset >= bytes.length) return undefined;
+      ctx = {
+        arch: "x64",
+        rexW: (pfx & 0x08) !== 0,
+        rexR: (pfx & 0x04) !== 0,
+        rexX: (pfx & 0x02) !== 0,
+        rexB: (pfx & 0x01) !== 0,
+        rexPresent: true,
+      };
+    } else {
+      ctx = { arch: "x64", rexW: false, rexR: false, rexX: false, rexB: false, rexPresent: false };
+    }
+  }
+
+  const decoded = decodeOpcode(bytes, opcodeOffset, ctx);
+  if (!decoded) return undefined;
+  return { length: (opcodeOffset - offset) + decoded.length, mnemonic: decoded.mnemonic };
+}
+
+// Decode a single instruction whose opcode starts at `offset` (any REX prefix
+// already consumed). Lengths are relative to `offset`. With X86_CTX every path
+// is byte-identical to the original x86-only decoder.
+function decodeOpcode(bytes: Uint8Array, offset: number, ctx: DecodeCtx): DecodedInsn | undefined {
   if (offset >= bytes.length) return undefined;
   const b0 = bytes[offset];
+  const isX64 = ctx.arch === "x64";
+  // Default operand size (REX.W selects 64-bit).
+  const w: 8 | 32 | 64 = ctx.rexW ? 64 : 32;
+  const ext = (lo3: number, bit: boolean) => lo3 | (bit ? 8 : 0);
 
-  if (b0 >= 0x40 && b0 <= 0x47) return { length: 1, mnemonic: `inc ${REG_NAMES[b0 - 0x40]}` };
-  if (b0 >= 0x48 && b0 <= 0x4f) return { length: 1, mnemonic: `dec ${REG_NAMES[b0 - 0x48]}` };
-  if (b0 >= 0x50 && b0 <= 0x57) return { length: 1, mnemonic: `push ${REG_NAMES[b0 - 0x50]}` };
-  if (b0 >= 0x58 && b0 <= 0x5f) return { length: 1, mnemonic: `pop ${REG_NAMES[b0 - 0x58]}` };
-  if (b0 === 0x60) return { length: 1, mnemonic: "pushad" };
-  if (b0 === 0x61) return { length: 1, mnemonic: "popad" };
-  if (b0 === 0x90) return { length: 1, mnemonic: "nop" };
-  if (b0 >= 0x91 && b0 <= 0x97) return { length: 1, mnemonic: `xchg eax, ${REG_NAMES[b0 - 0x90]}` };
+  // One-byte inc/dec and pushad/popad do not exist in 64-bit mode (0x40–0x4f
+  // are REX prefixes; 0x60/0x61 are invalid).
+  if (!isX64) {
+    if (b0 >= 0x40 && b0 <= 0x47) return { length: 1, mnemonic: `inc ${REG_NAMES[b0 - 0x40]}` };
+    if (b0 >= 0x48 && b0 <= 0x4f) return { length: 1, mnemonic: `dec ${REG_NAMES[b0 - 0x48]}` };
+    if (b0 === 0x60) return { length: 1, mnemonic: "pushad" };
+    if (b0 === 0x61) return { length: 1, mnemonic: "popad" };
+  }
+  // push/pop are fixed 64-bit operand size in long mode.
+  if (b0 >= 0x50 && b0 <= 0x57) return { length: 1, mnemonic: `push ${gpReg(ext(b0 - 0x50, ctx.rexB), isX64 ? 64 : 32, ctx)}` };
+  if (b0 >= 0x58 && b0 <= 0x5f) return { length: 1, mnemonic: `pop ${gpReg(ext(b0 - 0x58, ctx.rexB), isX64 ? 64 : 32, ctx)}` };
+  if (b0 === 0x90 && !ctx.rexPresent) return { length: 1, mnemonic: "nop" };
+  if (b0 >= 0x90 && b0 <= 0x97) {
+    const acc = gpReg(0, w, ctx);
+    return { length: 1, mnemonic: `xchg ${acc}, ${gpReg(ext(b0 - 0x90, ctx.rexB), w, ctx)}` };
+  }
   if (b0 === 0xc9) return { length: 1, mnemonic: "leave" };
   if (b0 === 0xf8) return { length: 1, mnemonic: "clc" };
   if (b0 === 0xf9) return { length: 1, mnemonic: "stc" };
@@ -187,9 +273,19 @@ export function tryDecodeInsn(bytes: Uint8Array, offset: number): DecodedInsn | 
     return { length: 2, mnemonic: `push ${formatHex(signedByte(bytes[offset + 1]))}` };
   }
   if (b0 >= 0xb8 && b0 <= 0xbf) {
+    const reg = ext(b0 - 0xb8, ctx.rexB);
+    if (ctx.rexW) {
+      // REX.W + B8+r = movabs r64, imm64. Format the literal straight from the
+      // raw little-endian bytes to avoid any numeric precision loss.
+      if (offset + 8 >= bytes.length) return undefined;
+      let hex = "";
+      for (let i = 7; i >= 0; i--) hex += bytes[offset + 1 + i].toString(16).padStart(2, "0");
+      hex = hex.replace(/^0+(?=.)/, "");
+      return { length: 9, mnemonic: `mov ${gpReg(reg, 64, ctx)}, 0x${hex}` };
+    }
     const immediate = signedDword(bytes, offset + 1);
     if (immediate === undefined) return undefined;
-    return { length: 5, mnemonic: `mov ${REG_NAMES[b0 - 0xb8]}, ${formatHex(immediate)}` };
+    return { length: 5, mnemonic: `mov ${gpReg(reg, 32, ctx)}, ${formatHex(immediate)}` };
   }
 
   if (offset + 1 >= bytes.length) return undefined;
@@ -197,12 +293,14 @@ export function tryDecodeInsn(bytes: Uint8Array, offset: number): DecodedInsn | 
 
   for (const entry of ALU_REG_OPCODES) {
     if (b0 === entry.opcode) {
-      const decoded = decodeModRM(bytes, offset + 1, entry.width);
+      const width: 8 | 32 | 64 = entry.width === 8 ? 8 : w;
+      const decoded = decodeModRM(bytes, offset + 1, width, ctx);
       if (!decoded) return undefined;
-      const registers = entry.width === 8 ? BYTE_REG_NAMES : REG_NAMES;
       if (decoded.rm !== undefined) {
-        const dst = entry.form === "rm" ? registers[decoded.rm] : registers[decoded.reg];
-        const src = entry.form === "rm" ? registers[decoded.reg] : registers[decoded.rm];
+        const rmName = gpReg(decoded.rm, width, ctx);
+        const regName = gpReg(decoded.reg, width, ctx);
+        const dst = entry.form === "rm" ? rmName : regName;
+        const src = entry.form === "rm" ? regName : rmName;
         return { length: 1 + decoded.length, mnemonic: `${entry.name} ${dst}, ${src}` };
       }
       // Memory operands are only decoded for the data-movement instructions
@@ -210,32 +308,35 @@ export function tryDecodeInsn(bytes: Uint8Array, offset: number): DecodedInsn | 
       // register-only boundary rather than inventing incomplete addressing.
       if (entry.name !== "xchg" && entry.name !== "mov") return undefined;
       if (!decoded.memory) return undefined;
-      const dst = entry.form === "rm" ? decoded.memory : registers[decoded.reg];
-      const src = entry.form === "rm" ? registers[decoded.reg] : decoded.memory;
+      const regName = gpReg(decoded.reg, width, ctx);
+      const dst = entry.form === "rm" ? decoded.memory : regName;
+      const src = entry.form === "rm" ? regName : decoded.memory;
       return { length: 1 + decoded.length, mnemonic: `${entry.name} ${dst}, ${src}` };
     }
   }
 
   if (b0 === 0x8d) {
-    const decoded = decodeModRM(bytes, offset + 1);
+    const decoded = decodeModRM(bytes, offset + 1, w, ctx);
     if (!decoded?.memory) return undefined;
-    return { length: 1 + decoded.length, mnemonic: `lea ${REG_NAMES[decoded.reg]}, ${decoded.memory}` };
+    return { length: 1 + decoded.length, mnemonic: `lea ${gpReg(decoded.reg, w, ctx)}, ${decoded.memory}` };
   }
 
   if (b0 === 0xf7) {
-    const decoded = decodeModRM(bytes, offset + 1);
+    const decoded = decodeModRM(bytes, offset + 1, w, ctx);
     if (!decoded || decoded.rm === undefined) return undefined;
     const op = (b1 >> 3) & 7;
-    if (op === 2) return { length: 2, mnemonic: `not ${REG_NAMES[decoded.rm]}` };
-    if (op === 3) return { length: 2, mnemonic: `neg ${REG_NAMES[decoded.rm]}` };
+    if (op === 2) return { length: 1 + decoded.length, mnemonic: `not ${gpReg(decoded.rm, w, ctx)}` };
+    if (op === 3) return { length: 1 + decoded.length, mnemonic: `neg ${gpReg(decoded.rm, w, ctx)}` };
     return undefined;
   }
 
   if (b0 === 0xff) {
-    const decoded = decodeModRM(bytes, offset + 1);
+    // call/jmp through r/m operate on the 64-bit operand in long mode.
+    const width: 8 | 32 | 64 = isX64 ? 64 : 32;
+    const decoded = decodeModRM(bytes, offset + 1, width, ctx);
     if (!decoded) return undefined;
     const op = (b1 >> 3) & 7;
-    const operand = decoded.rm !== undefined ? REG_NAMES[decoded.rm] : decoded.memory;
+    const operand = decoded.rm !== undefined ? gpReg(decoded.rm, width, ctx) : decoded.memory;
     if (!operand) return undefined;
     if (op === 2) return { length: 1 + decoded.length, mnemonic: `call ${operand}` };
     if (op === 4) return { length: 1 + decoded.length, mnemonic: `jmp ${operand}` };
@@ -250,30 +351,30 @@ export function tryDecodeInsn(bytes: Uint8Array, offset: number): DecodedInsn | 
 
   if (b0 === 0x83) {
     if (offset + 2 >= bytes.length) return undefined;
-    const decoded = decodeModRM(bytes, offset + 1);
+    const decoded = decodeModRM(bytes, offset + 1, w, ctx);
     if (!decoded || decoded.rm === undefined) return undefined;
     const op = (b1 >> 3) & 7;
     const imm8 = bytes[offset + 2];
     const signed = imm8 > 0x7f ? imm8 - 0x100 : imm8;
     const name = GRP1_NAMES[op];
-    return { length: 3, mnemonic: `${name} ${REG_NAMES[decoded.rm]}, ${formatHex(signed < 0 ? (signed >>> 0) : imm8)}` };
+    return { length: 3, mnemonic: `${name} ${gpReg(decoded.rm, w, ctx)}, ${formatHex(signed < 0 ? (signed >>> 0) : imm8)}` };
   }
 
   if (b0 === 0x81) {
-    const decoded = decodeModRM(bytes, offset + 1);
+    const decoded = decodeModRM(bytes, offset + 1, w, ctx);
     if (!decoded || decoded.rm === undefined) return undefined;
     const immediateOffset = offset + 1 + decoded.length;
     const imm = signedDword(bytes, immediateOffset);
     if (imm === undefined) return undefined;
     const op = (b1 >> 3) & 7;
-    return { length: 1 + decoded.length + 4, mnemonic: `${GRP1_NAMES[op]} ${REG_NAMES[decoded.rm]}, ${formatHex(imm)}` };
+    return { length: 1 + decoded.length + 4, mnemonic: `${GRP1_NAMES[op]} ${gpReg(decoded.rm, w, ctx)}, ${formatHex(imm)}` };
   }
 
   for (const entry of ALU_EAX_IMM32) {
     if (b0 === entry.opcode) {
       if (offset + 4 >= bytes.length) return undefined;
       const imm = bytes[offset + 1] | (bytes[offset + 2] << 8) | (bytes[offset + 3] << 16) | ((bytes[offset + 4] << 24) >>> 0);
-      return { length: 5, mnemonic: `${entry.name} eax, ${formatHex(imm >>> 0)}` };
+      return { length: 5, mnemonic: `${entry.name} ${gpReg(0, w, ctx)}, ${formatHex(imm >>> 0)}` };
     }
   }
 
@@ -285,11 +386,12 @@ function tryDecodeSequence(
   startOffset: number,
   targetOffset: number,
   maxInsns: number,
+  arch: Arch = "x86",
 ): DecodedInsn[] | undefined {
   const insns: DecodedInsn[] = [];
   let pos = startOffset;
   while (pos < targetOffset && insns.length < maxInsns) {
-    const decoded = tryDecodeInsn(bytes, pos);
+    const decoded = tryDecodeInsn(bytes, pos, arch);
     if (!decoded) return undefined;
     pos += decoded.length;
     insns.push(decoded);
@@ -329,9 +431,7 @@ export function scanBackward(options: BackwardScanOptions): {
   warnings: string[];
   stats: Record<string, number>;
 } {
-  if (getPointerSize() !== 4) {
-    return { gadgets: [], warnings: ["Backward scanning is x86-only."], stats: {} };
-  }
+  const arch: Arch = getPointerSize() === 8 ? "x64" : "x86";
 
   const maxResults = options.maxResults ?? 500;
   const maxInsns = options.maxInstructionsPerGadget ?? 3;
@@ -366,7 +466,7 @@ export function scanBackward(options: BackwardScanOptions): {
       for (let i = 0; i < scanLimit; i++) {
         // Decode dispatch instructions from every byte boundary. This retains
         // overlapping streams while keeping CALL/JMP out of RET-chain paths.
-        const standalone = tryDecodeInsn(bytes, i);
+        const standalone = tryDecodeInsn(bytes, i, arch);
         const standaloneKind = standalone ? dispatchKind(standalone.mnemonic) : undefined;
         if (standaloneKind) {
           const addr = chunkStart + BigInt(i);
@@ -404,7 +504,7 @@ export function scanBackward(options: BackwardScanOptions): {
 
         for (let back = 1; back <= lookBack; back++) {
           const candidateStart = termStart - back;
-          const insns = tryDecodeSequence(bytes, candidateStart, termStart, maxInsns);
+          const insns = tryDecodeSequence(bytes, candidateStart, termStart, maxInsns, arch);
           if (!insns || insns.length === 0) continue;
           if (!hasUsefulEffect(insns)) continue;
           if (!isSequentialRetChain(insns.map((insn) => insn.mnemonic))) {

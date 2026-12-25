@@ -11594,10 +11594,10 @@ var osed_bundle = (() => {
         value = true ? "1.0.4" : globalThis[key2];
         break;
       case "__OSED_BUILD_TIME__":
-        value = true ? "2026-12-25T21:07:32.847Z" : globalThis[key2];
+        value = true ? "2026-12-25T21:21:18.295Z" : globalThis[key2];
         break;
       case "__OSED_GIT_COMMIT__":
-        value = true ? "f1c87166aecd" : globalThis[key2];
+        value = true ? "42e107a455d8" : globalThis[key2];
         break;
     }
     return typeof value === "string" && value.length > 0 ? value : fallback;
@@ -16172,6 +16172,22 @@ var osed_bundle = (() => {
   // src/core/backward_scanner.ts
   var REG_NAMES = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
   var BYTE_REG_NAMES = ["al", "cl", "dl", "bl", "ah", "ch", "dh", "bh"];
+  var REG64 = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+  var REG32_X64 = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d"];
+  var BYTE_REG_X64_REX = ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b"];
+  var BYTE_REG_X64_NOREX = ["al", "cl", "dl", "bl", "ah", "ch", "dh", "bh"];
+  var X86_CTX = { arch: "x86", rexW: false, rexR: false, rexX: false, rexB: false, rexPresent: false };
+  function gpReg(index, width, ctx) {
+    if (ctx.arch !== "x64") {
+      return (width === 8 ? BYTE_REG_NAMES : REG_NAMES)[index];
+    }
+    if (width === 64) return REG64[index];
+    if (width === 8) return (ctx.rexPresent ? BYTE_REG_X64_REX : BYTE_REG_X64_NOREX)[index];
+    return REG32_X64[index];
+  }
+  function addrReg(index, ctx) {
+    return ctx.arch === "x64" ? REG64[index] : REG_NAMES[index];
+  }
   var ALU_REG_OPCODES = [
     { opcode: 1, name: "add", form: "rm" },
     { opcode: 3, name: "add", form: "reg" },
@@ -16249,27 +16265,27 @@ var osed_bundle = (() => {
     if (value === 0) return "";
     return value < 0 ? `-0x${(-value).toString(16)}` : `+0x${value.toString(16)}`;
   }
-  function decodeModRM(bytes, offset, width = 32) {
+  function decodeModRM(bytes, offset, width = 32, ctx = X86_CTX) {
     if (offset >= bytes.length) return void 0;
     const modrm = bytes[offset];
     const mod = modrm >> 6;
-    const reg = modrm >> 3 & 7;
-    const rm = modrm & 7;
-    if (mod === 3) return { reg, rm, length: 1 };
+    const reg = modrm >> 3 & 7 | (ctx.rexR ? 8 : 0);
+    const rmField = modrm & 7;
+    if (mod === 3) return { reg, rm: rmField | (ctx.rexB ? 8 : 0), length: 1 };
     let cursor = offset + 1;
     let base;
     let index;
     let scale = 1;
     let displacement = 0;
     let hasDisplacement = false;
-    if (rm === 4) {
+    if (rmField === 4) {
       if (cursor >= bytes.length) return void 0;
       const sib = bytes[cursor++];
       scale = 1 << (sib >> 6);
       const indexId = sib >> 3 & 7;
       const baseId = sib & 7;
-      if (indexId !== 4) index = REG_NAMES[indexId];
-      if (!(mod === 0 && baseId === 5)) base = REG_NAMES[baseId];
+      if (indexId !== 4 || ctx.rexX) index = addrReg(indexId | (ctx.rexX ? 8 : 0), ctx);
+      if (!(mod === 0 && baseId === 5)) base = addrReg(baseId | (ctx.rexB ? 8 : 0), ctx);
       if (mod === 0 && baseId === 5) {
         const value = signedDword(bytes, cursor);
         if (value === void 0) return void 0;
@@ -16277,14 +16293,15 @@ var osed_bundle = (() => {
         hasDisplacement = true;
         cursor += 4;
       }
-    } else if (mod === 0 && rm === 5) {
+    } else if (mod === 0 && rmField === 5) {
       const value = signedDword(bytes, cursor);
       if (value === void 0) return void 0;
       displacement = value;
       hasDisplacement = true;
       cursor += 4;
+      if (ctx.arch === "x64") base = "rip";
     } else {
-      base = REG_NAMES[rm];
+      base = addrReg(rmField | (ctx.rexB ? 8 : 0), ctx);
     }
     if (mod === 1) {
       if (cursor >= bytes.length) return void 0;
@@ -16305,19 +16322,53 @@ var osed_bundle = (() => {
       if (!expression) expression = formatHex(displacement);
       else expression += formatDisplacement(displacement);
     }
-    return { reg, memory: `${width === 8 ? "byte" : "dword"} [${expression}]`, length: cursor - offset };
+    const sizeLabel = width === 8 ? "byte" : width === 64 ? "qword" : "dword";
+    return { reg, memory: `${sizeLabel} [${expression}]`, length: cursor - offset };
   }
-  function tryDecodeInsn(bytes, offset) {
+  function tryDecodeInsn(bytes, offset, arch = "x86") {
+    if (offset >= bytes.length) return void 0;
+    let opcodeOffset = offset;
+    let ctx = X86_CTX;
+    if (arch === "x64") {
+      const pfx = bytes[opcodeOffset];
+      if (pfx >= 64 && pfx <= 79) {
+        opcodeOffset += 1;
+        if (opcodeOffset >= bytes.length) return void 0;
+        ctx = {
+          arch: "x64",
+          rexW: (pfx & 8) !== 0,
+          rexR: (pfx & 4) !== 0,
+          rexX: (pfx & 2) !== 0,
+          rexB: (pfx & 1) !== 0,
+          rexPresent: true
+        };
+      } else {
+        ctx = { arch: "x64", rexW: false, rexR: false, rexX: false, rexB: false, rexPresent: false };
+      }
+    }
+    const decoded = decodeOpcode(bytes, opcodeOffset, ctx);
+    if (!decoded) return void 0;
+    return { length: opcodeOffset - offset + decoded.length, mnemonic: decoded.mnemonic };
+  }
+  function decodeOpcode(bytes, offset, ctx) {
     if (offset >= bytes.length) return void 0;
     const b0 = bytes[offset];
-    if (b0 >= 64 && b0 <= 71) return { length: 1, mnemonic: `inc ${REG_NAMES[b0 - 64]}` };
-    if (b0 >= 72 && b0 <= 79) return { length: 1, mnemonic: `dec ${REG_NAMES[b0 - 72]}` };
-    if (b0 >= 80 && b0 <= 87) return { length: 1, mnemonic: `push ${REG_NAMES[b0 - 80]}` };
-    if (b0 >= 88 && b0 <= 95) return { length: 1, mnemonic: `pop ${REG_NAMES[b0 - 88]}` };
-    if (b0 === 96) return { length: 1, mnemonic: "pushad" };
-    if (b0 === 97) return { length: 1, mnemonic: "popad" };
-    if (b0 === 144) return { length: 1, mnemonic: "nop" };
-    if (b0 >= 145 && b0 <= 151) return { length: 1, mnemonic: `xchg eax, ${REG_NAMES[b0 - 144]}` };
+    const isX64 = ctx.arch === "x64";
+    const w = ctx.rexW ? 64 : 32;
+    const ext = (lo3, bit) => lo3 | (bit ? 8 : 0);
+    if (!isX64) {
+      if (b0 >= 64 && b0 <= 71) return { length: 1, mnemonic: `inc ${REG_NAMES[b0 - 64]}` };
+      if (b0 >= 72 && b0 <= 79) return { length: 1, mnemonic: `dec ${REG_NAMES[b0 - 72]}` };
+      if (b0 === 96) return { length: 1, mnemonic: "pushad" };
+      if (b0 === 97) return { length: 1, mnemonic: "popad" };
+    }
+    if (b0 >= 80 && b0 <= 87) return { length: 1, mnemonic: `push ${gpReg(ext(b0 - 80, ctx.rexB), isX64 ? 64 : 32, ctx)}` };
+    if (b0 >= 88 && b0 <= 95) return { length: 1, mnemonic: `pop ${gpReg(ext(b0 - 88, ctx.rexB), isX64 ? 64 : 32, ctx)}` };
+    if (b0 === 144 && !ctx.rexPresent) return { length: 1, mnemonic: "nop" };
+    if (b0 >= 144 && b0 <= 151) {
+      const acc = gpReg(0, w, ctx);
+      return { length: 1, mnemonic: `xchg ${acc}, ${gpReg(ext(b0 - 144, ctx.rexB), w, ctx)}` };
+    }
     if (b0 === 201) return { length: 1, mnemonic: "leave" };
     if (b0 === 248) return { length: 1, mnemonic: "clc" };
     if (b0 === 249) return { length: 1, mnemonic: "stc" };
@@ -16331,47 +16382,59 @@ var osed_bundle = (() => {
       return { length: 2, mnemonic: `push ${formatHex(signedByte(bytes[offset + 1]))}` };
     }
     if (b0 >= 184 && b0 <= 191) {
+      const reg = ext(b0 - 184, ctx.rexB);
+      if (ctx.rexW) {
+        if (offset + 8 >= bytes.length) return void 0;
+        let hex4 = "";
+        for (let i = 7; i >= 0; i--) hex4 += bytes[offset + 1 + i].toString(16).padStart(2, "0");
+        hex4 = hex4.replace(/^0+(?=.)/, "");
+        return { length: 9, mnemonic: `mov ${gpReg(reg, 64, ctx)}, 0x${hex4}` };
+      }
       const immediate = signedDword(bytes, offset + 1);
       if (immediate === void 0) return void 0;
-      return { length: 5, mnemonic: `mov ${REG_NAMES[b0 - 184]}, ${formatHex(immediate)}` };
+      return { length: 5, mnemonic: `mov ${gpReg(reg, 32, ctx)}, ${formatHex(immediate)}` };
     }
     if (offset + 1 >= bytes.length) return void 0;
     const b1 = bytes[offset + 1];
     for (const entry of ALU_REG_OPCODES) {
       if (b0 === entry.opcode) {
-        const decoded = decodeModRM(bytes, offset + 1, entry.width);
+        const width = entry.width === 8 ? 8 : w;
+        const decoded = decodeModRM(bytes, offset + 1, width, ctx);
         if (!decoded) return void 0;
-        const registers = entry.width === 8 ? BYTE_REG_NAMES : REG_NAMES;
         if (decoded.rm !== void 0) {
-          const dst2 = entry.form === "rm" ? registers[decoded.rm] : registers[decoded.reg];
-          const src2 = entry.form === "rm" ? registers[decoded.reg] : registers[decoded.rm];
+          const rmName = gpReg(decoded.rm, width, ctx);
+          const regName2 = gpReg(decoded.reg, width, ctx);
+          const dst2 = entry.form === "rm" ? rmName : regName2;
+          const src2 = entry.form === "rm" ? regName2 : rmName;
           return { length: 1 + decoded.length, mnemonic: `${entry.name} ${dst2}, ${src2}` };
         }
         if (entry.name !== "xchg" && entry.name !== "mov") return void 0;
         if (!decoded.memory) return void 0;
-        const dst = entry.form === "rm" ? decoded.memory : registers[decoded.reg];
-        const src = entry.form === "rm" ? registers[decoded.reg] : decoded.memory;
+        const regName = gpReg(decoded.reg, width, ctx);
+        const dst = entry.form === "rm" ? decoded.memory : regName;
+        const src = entry.form === "rm" ? regName : decoded.memory;
         return { length: 1 + decoded.length, mnemonic: `${entry.name} ${dst}, ${src}` };
       }
     }
     if (b0 === 141) {
-      const decoded = decodeModRM(bytes, offset + 1);
+      const decoded = decodeModRM(bytes, offset + 1, w, ctx);
       if (!(decoded == null ? void 0 : decoded.memory)) return void 0;
-      return { length: 1 + decoded.length, mnemonic: `lea ${REG_NAMES[decoded.reg]}, ${decoded.memory}` };
+      return { length: 1 + decoded.length, mnemonic: `lea ${gpReg(decoded.reg, w, ctx)}, ${decoded.memory}` };
     }
     if (b0 === 247) {
-      const decoded = decodeModRM(bytes, offset + 1);
+      const decoded = decodeModRM(bytes, offset + 1, w, ctx);
       if (!decoded || decoded.rm === void 0) return void 0;
       const op4 = b1 >> 3 & 7;
-      if (op4 === 2) return { length: 2, mnemonic: `not ${REG_NAMES[decoded.rm]}` };
-      if (op4 === 3) return { length: 2, mnemonic: `neg ${REG_NAMES[decoded.rm]}` };
+      if (op4 === 2) return { length: 1 + decoded.length, mnemonic: `not ${gpReg(decoded.rm, w, ctx)}` };
+      if (op4 === 3) return { length: 1 + decoded.length, mnemonic: `neg ${gpReg(decoded.rm, w, ctx)}` };
       return void 0;
     }
     if (b0 === 255) {
-      const decoded = decodeModRM(bytes, offset + 1);
+      const width = isX64 ? 64 : 32;
+      const decoded = decodeModRM(bytes, offset + 1, width, ctx);
       if (!decoded) return void 0;
       const op4 = b1 >> 3 & 7;
-      const operand = decoded.rm !== void 0 ? REG_NAMES[decoded.rm] : decoded.memory;
+      const operand = decoded.rm !== void 0 ? gpReg(decoded.rm, width, ctx) : decoded.memory;
       if (!operand) return void 0;
       if (op4 === 2) return { length: 1 + decoded.length, mnemonic: `call ${operand}` };
       if (op4 === 4) return { length: 1 + decoded.length, mnemonic: `jmp ${operand}` };
@@ -16384,37 +16447,37 @@ var osed_bundle = (() => {
     }
     if (b0 === 131) {
       if (offset + 2 >= bytes.length) return void 0;
-      const decoded = decodeModRM(bytes, offset + 1);
+      const decoded = decodeModRM(bytes, offset + 1, w, ctx);
       if (!decoded || decoded.rm === void 0) return void 0;
       const op4 = b1 >> 3 & 7;
       const imm8 = bytes[offset + 2];
       const signed = imm8 > 127 ? imm8 - 256 : imm8;
       const name = GRP1_NAMES[op4];
-      return { length: 3, mnemonic: `${name} ${REG_NAMES[decoded.rm]}, ${formatHex(signed < 0 ? signed >>> 0 : imm8)}` };
+      return { length: 3, mnemonic: `${name} ${gpReg(decoded.rm, w, ctx)}, ${formatHex(signed < 0 ? signed >>> 0 : imm8)}` };
     }
     if (b0 === 129) {
-      const decoded = decodeModRM(bytes, offset + 1);
+      const decoded = decodeModRM(bytes, offset + 1, w, ctx);
       if (!decoded || decoded.rm === void 0) return void 0;
       const immediateOffset = offset + 1 + decoded.length;
       const imm = signedDword(bytes, immediateOffset);
       if (imm === void 0) return void 0;
       const op4 = b1 >> 3 & 7;
-      return { length: 1 + decoded.length + 4, mnemonic: `${GRP1_NAMES[op4]} ${REG_NAMES[decoded.rm]}, ${formatHex(imm)}` };
+      return { length: 1 + decoded.length + 4, mnemonic: `${GRP1_NAMES[op4]} ${gpReg(decoded.rm, w, ctx)}, ${formatHex(imm)}` };
     }
     for (const entry of ALU_EAX_IMM32) {
       if (b0 === entry.opcode) {
         if (offset + 4 >= bytes.length) return void 0;
         const imm = bytes[offset + 1] | bytes[offset + 2] << 8 | bytes[offset + 3] << 16 | bytes[offset + 4] << 24 >>> 0;
-        return { length: 5, mnemonic: `${entry.name} eax, ${formatHex(imm >>> 0)}` };
+        return { length: 5, mnemonic: `${entry.name} ${gpReg(0, w, ctx)}, ${formatHex(imm >>> 0)}` };
       }
     }
     return void 0;
   }
-  function tryDecodeSequence(bytes, startOffset, targetOffset, maxInsns) {
+  function tryDecodeSequence(bytes, startOffset, targetOffset, maxInsns, arch = "x86") {
     const insns = [];
     let pos = startOffset;
     while (pos < targetOffset && insns.length < maxInsns) {
-      const decoded = tryDecodeInsn(bytes, pos);
+      const decoded = tryDecodeInsn(bytes, pos, arch);
       if (!decoded) return void 0;
       pos += decoded.length;
       insns.push(decoded);
@@ -16443,9 +16506,7 @@ var osed_bundle = (() => {
   }
   function scanBackward(options) {
     var _a, _b, _c;
-    if (getPointerSize() !== 4) {
-      return { gadgets: [], warnings: ["Backward scanning is x86-only."], stats: {} };
-    }
+    const arch = getPointerSize() === 8 ? "x64" : "x86";
     const maxResults = (_a = options.maxResults) != null ? _a : 500;
     const maxInsns = (_b = options.maxInstructionsPerGadget) != null ? _b : 3;
     const maxBack = (_c = options.maxBackwardBytes) != null ? _c : 12;
@@ -16472,7 +16533,7 @@ var osed_bundle = (() => {
         if (!bytes) continue;
         const scanLimit = Math.min(bytes.length, remaining < 16384 ? remaining : 16384);
         for (let i = 0; i < scanLimit; i++) {
-          const standalone = tryDecodeInsn(bytes, i);
+          const standalone = tryDecodeInsn(bytes, i, arch);
           const standaloneKind = standalone ? dispatchKind(standalone.mnemonic) : void 0;
           if (standaloneKind) {
             const addr = chunkStart + BigInt(i);
@@ -16506,7 +16567,7 @@ var osed_bundle = (() => {
           const lookBack = Math.min(termStart, maxBack);
           for (let back = 1; back <= lookBack; back++) {
             const candidateStart = termStart - back;
-            const insns = tryDecodeSequence(bytes, candidateStart, termStart, maxInsns);
+            const insns = tryDecodeSequence(bytes, candidateStart, termStart, maxInsns, arch);
             if (!insns || insns.length === 0) continue;
             if (!hasUsefulEffect(insns)) continue;
             if (!isSequentialRetChain(insns.map((insn) => insn.mnemonic))) {
