@@ -7343,21 +7343,142 @@ var osed_bundle = (() => {
   // src/rop/proof/types.ts
   var PROOF_RECORD_SCHEMA_VERSION = "v1";
 
+  // src/semantics/registers.ts
+  var X86_REGISTERS3 = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
+  var X64_REGISTERS = [
+    "rax",
+    "rcx",
+    "rdx",
+    "rbx",
+    "rsp",
+    "rbp",
+    "rsi",
+    "rdi",
+    "r8",
+    "r9",
+    "r10",
+    "r11",
+    "r12",
+    "r13",
+    "r14",
+    "r15"
+  ];
+  function canonicalRegisters(arch) {
+    return arch === "x64" ? X64_REGISTERS : X86_REGISTERS3;
+  }
+  function archForPointerSize(pointerSize) {
+    return pointerSize === 8 ? "x64" : "x86";
+  }
+  var X86_FULL = {
+    eax: "eax",
+    ecx: "ecx",
+    edx: "edx",
+    ebx: "ebx",
+    esp: "esp",
+    ebp: "ebp",
+    esi: "esi",
+    edi: "edi"
+  };
+  var X64_FULL = {
+    rax: "rax",
+    eax: "rax",
+    rcx: "rcx",
+    ecx: "rcx",
+    rdx: "rdx",
+    edx: "rdx",
+    rbx: "rbx",
+    ebx: "rbx",
+    rsp: "rsp",
+    esp: "rsp",
+    rbp: "rbp",
+    ebp: "rbp",
+    rsi: "rsi",
+    esi: "rsi",
+    rdi: "rdi",
+    edi: "rdi",
+    r8: "r8",
+    r8d: "r8",
+    r9: "r9",
+    r9d: "r9",
+    r10: "r10",
+    r10d: "r10",
+    r11: "r11",
+    r11d: "r11",
+    r12: "r12",
+    r12d: "r12",
+    r13: "r13",
+    r13d: "r13",
+    r14: "r14",
+    r14d: "r14",
+    r15: "r15",
+    r15d: "r15"
+  };
+  function registerOperand(token, arch) {
+    const t = token.trim().toLowerCase();
+    return (arch === "x64" ? X64_FULL : X86_FULL)[t];
+  }
+  var X86_BYTE_PARENTS = {
+    al: "eax",
+    ah: "eax",
+    cl: "ecx",
+    ch: "ecx",
+    dl: "edx",
+    dh: "edx",
+    bl: "ebx",
+    bh: "ebx"
+  };
+  var X64_BYTE_PARENTS = {
+    al: "rax",
+    ah: "rax",
+    cl: "rcx",
+    ch: "rcx",
+    dl: "rdx",
+    dh: "rdx",
+    bl: "rbx",
+    bh: "rbx",
+    spl: "rsp",
+    bpl: "rbp",
+    sil: "rsi",
+    dil: "rdi",
+    r8b: "r8",
+    r9b: "r9",
+    r10b: "r10",
+    r11b: "r11",
+    r12b: "r12",
+    r13b: "r13",
+    r14b: "r14",
+    r15b: "r15"
+  };
+  function byteRegisterParent(token, arch) {
+    const t = token.trim().toLowerCase();
+    return (arch === "x64" ? X64_BYTE_PARENTS : X86_BYTE_PARENTS)[t];
+  }
+  function registersInMemoryExpression(text, arch) {
+    var _a;
+    const inner = (_a = text.toLowerCase().match(/\[([^\]]+)\]/)) == null ? void 0 : _a[1];
+    if (!inner) return [];
+    const result3 = [];
+    for (const token of inner.split(/[^a-z0-9]+/)) {
+      const reg = registerOperand(token, arch);
+      if (reg && !result3.includes(reg)) result3.push(reg);
+    }
+    return result3;
+  }
+
   // src/semantics/types.ts
   var SEMANTIC_SCHEMA_VERSION = "v1";
 
   // src/semantics/instruction-semantics.ts
-  var REGISTERS = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
-  var BYTE_REGISTER_PARENTS = {
-    al: "eax",
-    cl: "ecx",
-    dl: "edx",
-    bl: "ebx",
-    ah: "eax",
-    ch: "ecx",
-    dh: "edx",
-    bh: "ebx"
-  };
+  var activeArch = "x86";
+  function stackPointer2() {
+    return activeArch === "x64" ? "rsp" : "esp";
+  }
+  function basePointer() {
+    return activeArch === "x64" ? "rbp" : "ebp";
+  }
+  function wordSize() {
+    return activeArch === "x64" ? 8 : 4;
+  }
   function makeSet(exact = [], conservative = [], unknown = false) {
     return {
       exact: new Set(exact),
@@ -7387,8 +7508,9 @@ var osed_bundle = (() => {
     if (!normalized) {
       return { kind: "unknown", text: normalized };
     }
-    if (REGISTERS.includes(normalized)) {
-      return { kind: "register", text: normalized, register: normalized };
+    const register2 = registerOperand(normalized, activeArch);
+    if (register2) {
+      return { kind: "register", text: normalized, register: register2 };
     }
     if (/^-?(?:0x[0-9a-f]+|\d+)$/.test(normalized)) {
       return { kind: "immediate", text: normalized };
@@ -7399,17 +7521,7 @@ var osed_bundle = (() => {
     return { kind: "unknown", text: normalized };
   }
   function memoryRegisters(text) {
-    var _a, _b;
-    const expression = (_a = text.toLowerCase().match(/\[([^\]]+)\]/)) == null ? void 0 : _a[1];
-    if (!expression) return [];
-    const matches = (_b = expression.match(/\b(?:eax|ecx|edx|ebx|esp|ebp|esi|edi)\b/g)) != null ? _b : [];
-    const registers = [];
-    for (const register2 of matches) {
-      if (REGISTERS.includes(register2) && !registers.includes(register2)) {
-        registers.push(register2);
-      }
-    }
-    return registers;
+    return registersInMemoryExpression(text, activeArch);
   }
   function isRegisterOperand(operand) {
     return operand.kind === "register" && operand.register !== void 0;
@@ -7480,12 +7592,12 @@ var osed_bundle = (() => {
     return { kind: "memory", address, confidence: "EXACT" };
   }
   function memoryAddressExpression(text) {
-    const match = text.toLowerCase().match(/\[\s*([a-z]{3})(?:\s*([+-])\s*(0x[0-9a-f]+|\d+))?\s*\]/);
+    const match = text.toLowerCase().match(/\[\s*([a-z][a-z0-9]{1,3})(?:\s*([+-])\s*(0x[0-9a-f]+|\d+))?\s*\]/);
     if (!match) {
       return void 0;
     }
-    const register2 = match[1];
-    if (!REGISTERS.includes(register2)) {
+    const register2 = registerOperand(match[1], activeArch);
+    if (!register2) {
       return void 0;
     }
     const rawOffset = match[3] === void 0 ? 0 : parseImmediateValue(match[3]);
@@ -7496,7 +7608,7 @@ var osed_bundle = (() => {
     return registerExpr(register2, offset);
   }
   function stackDeltaForRegisterImmediate(register2, delta) {
-    return register2 === "esp" && delta !== void 0 ? { exact: [delta] } : void 0;
+    return register2 === stackPointer2() && delta !== void 0 ? { exact: [delta] } : void 0;
   }
   function unsupported(instruction) {
     const text = canonicalizeInstruction(instruction);
@@ -7527,16 +7639,18 @@ var osed_bundle = (() => {
         if (!isRegisterOperand(operand)) {
           return {};
         }
-        const popsEsp = operand.register === "esp";
+        const sp = stackPointer2();
+        const word = wordSize();
+        const popsSp = operand.register === sp;
         return {
-          reads: ["esp"],
+          reads: [sp],
           writes: [operand.register],
-          stackDelta: popsEsp ? { unknown: true } : { exact: [4] },
-          memoryReads: ["[esp]"],
+          stackDelta: popsSp ? { unknown: true } : { exact: [word] },
+          memoryReads: [`[${sp}]`],
           flowEffects: [],
-          registerEffects: popsEsp ? { esp: unknownExpr() } : {
-            [operand.register]: memoryExpr(registerExpr("esp")),
-            esp: selfPlus(4)
+          registerEffects: popsSp ? { [sp]: unknownExpr() } : {
+            [operand.register]: memoryExpr(registerExpr(sp)),
+            [sp]: selfPlus(word)
           },
           evidence: [`POP ${operand.register} reads stack and writes ${operand.register}`]
         };
@@ -7550,12 +7664,14 @@ var osed_bundle = (() => {
         if (!isRegisterOperand(operand)) {
           return {};
         }
+        const sp = stackPointer2();
+        const word = wordSize();
         return {
-          reads: [operand.register, "esp"],
-          writes: ["esp"],
-          stackDelta: { exact: [-4] },
-          memoryWrites: ["[esp]"],
-          registerEffects: { esp: selfPlus(-4) },
+          reads: [operand.register, sp],
+          writes: [sp],
+          stackDelta: { exact: [-word] },
+          memoryWrites: [`[${sp}]`],
+          registerEffects: { [sp]: selfPlus(-word) },
           evidence: [`PUSH ${operand.register} decrements stack pointer`]
         };
       }
@@ -7566,12 +7682,14 @@ var osed_bundle = (() => {
       evaluate: (instruction) => {
         const operand = parseOperand(instruction.operands[0]);
         if (operand.kind !== "immediate") return {};
+        const sp = stackPointer2();
+        const word = wordSize();
         return {
-          reads: ["esp"],
-          writes: ["esp"],
-          stackDelta: { exact: [-4] },
-          memoryWrites: ["[esp]"],
-          registerEffects: { esp: selfPlus(-4) },
+          reads: [sp],
+          writes: [sp],
+          stackDelta: { exact: [-word] },
+          memoryWrites: [`[${sp}]`],
+          registerEffects: { [sp]: selfPlus(-word) },
           evidence: [`PUSH ${operand.text} decrements stack pointer`]
         };
       }
@@ -7580,15 +7698,17 @@ var osed_bundle = (() => {
       name: "ret",
       match: (instruction) => instruction.mnemonic === "ret",
       evaluate: (instruction) => {
+        const sp = stackPointer2();
+        const word = wordSize();
         const imm = immediateOperand(instruction);
-        const delta = imm === void 0 ? 4 : 4 + imm;
+        const delta = imm === void 0 ? word : word + imm;
         const evidence = imm === void 0 ? ["RET pops return address"] : [`RET ${imm} adjusts stack by ${delta}`];
         return {
-          reads: ["esp"],
-          writes: ["esp"],
+          reads: [sp],
+          writes: [sp],
           stackDelta: { exact: [delta] },
           flowEffects: ["RETURN"],
-          registerEffects: { esp: selfPlus(delta) },
+          registerEffects: { [sp]: selfPlus(delta) },
           evidence
         };
       }
@@ -7631,12 +7751,12 @@ var osed_bundle = (() => {
       evaluate: (instruction) => {
         const left = parseOperand(instruction.operands[0]);
         const right = instruction.operands[1].trim().toLowerCase();
-        const source = BYTE_REGISTER_PARENTS[right];
+        const source = byteRegisterParent(right, activeArch);
         if (left.kind !== "memory" || !/^byte(?: ptr)?\s+\[/.test(left.text) || !source) return {};
         const addressRegisters = memoryRegisters(left.text);
         return {
           reads: [source, ...addressRegisters],
-          writes: addressRegisters[0] === "esp" ? ["esp"] : [],
+          writes: addressRegisters[0] === stackPointer2() ? [stackPointer2()] : [],
           memoryWrites: [left.text],
           evidence: [`MOV ${left.text}, ${right}`]
         };
@@ -7647,7 +7767,7 @@ var osed_bundle = (() => {
       match: (instruction) => instruction.mnemonic === "mov" && instruction.operands.length === 2,
       evaluate: (instruction) => {
         const destination = instruction.operands[0].trim().toLowerCase();
-        const parent2 = BYTE_REGISTER_PARENTS[destination];
+        const parent2 = byteRegisterParent(destination, activeArch);
         const right = parseOperand(instruction.operands[1]);
         if (!parent2 || right.kind !== "memory" || !/^byte(?: ptr)?\s+\[/.test(right.text)) return {};
         return {
@@ -7692,7 +7812,7 @@ var osed_bundle = (() => {
         const base = addressRegisters[0];
         return {
           reads: [right.register, ...addressRegisters],
-          writes: base === "esp" ? ["esp"] : [],
+          writes: base === stackPointer2() ? [stackPointer2()] : [],
           memoryWrites: [left.text],
           evidence: [`MOV ${left.text}, ${right.register}`]
         };
@@ -8052,17 +8172,22 @@ var osed_bundle = (() => {
     {
       name: "leave",
       match: (instruction) => instruction.mnemonic === "leave",
-      evaluate: () => ({
-        reads: ["ebp", "esp"],
-        writes: ["esp", "ebp"],
-        stackDelta: { conservative: [4] },
-        memoryReads: ["[ebp]"],
-        registerEffects: {
-          esp: registerExpr("ebp", 4),
-          ebp: memoryExpr(registerExpr("ebp"))
-        },
-        evidence: ["LEAVE restores frame and pops saved base pointer"]
-      })
+      evaluate: () => {
+        const sp = stackPointer2();
+        const bp = basePointer();
+        const word = wordSize();
+        return {
+          reads: [bp, sp],
+          writes: [sp, bp],
+          stackDelta: { conservative: [word] },
+          memoryReads: [`[${bp}]`],
+          registerEffects: {
+            [sp]: registerExpr(bp, word),
+            [bp]: memoryExpr(registerExpr(bp))
+          },
+          evidence: ["LEAVE restores frame and pops saved base pointer"]
+        };
+      }
     },
     {
       name: "call",
@@ -8070,13 +8195,15 @@ var osed_bundle = (() => {
       evaluate: (instruction) => {
         const operand = parseOperand(instruction.operands[0]);
         const addressRegisters = operand.kind === "memory" ? memoryRegisters(operand.text) : [];
+        const sp = stackPointer2();
+        const word = wordSize();
         return {
           reads: operand.kind === "register" ? [operand.register] : addressRegisters,
-          writes: ["esp"],
-          stackDelta: { exact: [-4] },
+          writes: [sp],
+          stackDelta: { exact: [-word] },
           memoryReads: operand.kind === "memory" ? [operand.text] : [],
           flowEffects: ["CALL"],
-          registerEffects: { esp: selfPlus(-4) },
+          registerEffects: { [sp]: selfPlus(-word) },
           evidence: [`CALL ${instruction.operands.join(", ")}`]
         };
       }
@@ -8126,7 +8253,8 @@ var osed_bundle = (() => {
       supported
     };
   }
-  function analyzeInstruction(instruction, index) {
+  function analyzeInstruction(instruction, index, arch = "x86") {
+    activeArch = arch;
     for (const rule of RULES) {
       if (!rule.match(instruction)) {
         continue;
@@ -8145,7 +8273,6 @@ var osed_bundle = (() => {
   }
 
   // src/semantics/compose.ts
-  var REGISTERS2 = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
   function makeSet2(exact = [], conservative = [], unknown = false) {
     return {
       exact: new Set(exact),
@@ -8187,8 +8314,8 @@ var osed_bundle = (() => {
   function registerIdentity(register2) {
     return { kind: "affine", base: register2, offset: { kind: "constant", value: 0 } };
   }
-  function initialRegisterTransforms() {
-    return Object.fromEntries(REGISTERS2.map((register2) => [register2, registerIdentity(register2)]));
+  function initialRegisterTransforms(arch = "x86") {
+    return Object.fromEntries(canonicalRegisters(arch).map((register2) => [register2, registerIdentity(register2)]));
   }
   function unknownExpr2() {
     return { kind: "unknown" };
@@ -8240,13 +8367,16 @@ var osed_bundle = (() => {
       };
     }
     const baseExpr = expr.base === "self" ? target ? state[target] : unknownExpr2() : expr.base === "none" ? { kind: "affine", base: "none", offset: { kind: "constant", value: 0 } } : state[expr.base];
+    if (!baseExpr) {
+      return unknownExpr2();
+    }
     return addOffset(baseExpr, expr.offset);
   }
-  function aggregateRegisterTransforms(instructionSemantics) {
-    let state = initialRegisterTransforms();
+  function aggregateRegisterTransforms(instructionSemantics, arch = "x86") {
+    let state = initialRegisterTransforms(arch);
     for (const step of instructionSemantics) {
       if (step.registerEffectsUnknown) {
-        state = Object.fromEntries(REGISTERS2.map((register2) => [register2, unknownExpr2()]));
+        state = Object.fromEntries(canonicalRegisters(arch).map((register2) => [register2, unknownExpr2()]));
         continue;
       }
       const nextState = __spreadValues({}, state);
@@ -8257,17 +8387,18 @@ var osed_bundle = (() => {
     }
     return state;
   }
-  function balancedEspCapture(instructions) {
+  function balancedEspCapture(instructions, arch = "x86") {
     var _a;
+    const sp = arch === "x64" ? "rsp" : "esp";
     for (let start = 0; start < instructions.length; start += 1) {
       const first = instructions[start];
-      if (first.mnemonic !== "push" || ((_a = first.operands[0]) == null ? void 0 : _a.trim().toLowerCase()) !== "esp") continue;
+      if (first.mnemonic !== "push" || ((_a = first.operands[0]) == null ? void 0 : _a.trim().toLowerCase()) !== sp) continue;
       for (let index = start + 1; index < instructions.length; index += 1) {
         const current = instructions[index];
         const mnemonic = current.mnemonic.toLowerCase();
         const operands = current.operands.map((operand) => operand.trim().toLowerCase());
-        if (mnemonic === "pop" && operands.length === 1 && operands[0] !== "esp") return operands[0];
-        if (mnemonic === "push" || mnemonic === "pop" || mnemonic === "ret" || operands.some((operand) => operand.includes("esp") || operand.includes("[esp"))) break;
+        if (mnemonic === "pop" && operands.length === 1 && operands[0] !== sp) return operands[0];
+        if (mnemonic === "push" || mnemonic === "pop" || mnemonic === "ret" || operands.some((operand) => operand.includes(sp))) break;
       }
     }
     return void 0;
@@ -8330,8 +8461,8 @@ var osed_bundle = (() => {
       registerTransforms: initialRegisterTransforms()
     };
   }
-  function composeSemanticSequence(sequence) {
-    const instructionSemantics = sequence.instructions.map((instruction, index) => analyzeInstruction(instruction, index));
+  function composeSemanticSequence(sequence, arch = "x86") {
+    const instructionSemantics = sequence.instructions.map((instruction, index) => analyzeInstruction(instruction, index, arch));
     const summary = makeSummary();
     for (const semantic of instructionSemantics) {
       summary.reads = appendField(summary.reads, semantic.reads);
@@ -8343,9 +8474,9 @@ var osed_bundle = (() => {
       summary.flowEffects = appendField(summary.flowEffects, semantic.flowEffects);
     }
     summary.stackDelta = aggregateStackDelta(instructionSemantics);
-    summary.registerTransforms = aggregateRegisterTransforms(instructionSemantics);
-    const capture = balancedEspCapture(sequence.instructions);
-    if (capture) summary.registerTransforms[capture] = registerIdentity("esp");
+    summary.registerTransforms = aggregateRegisterTransforms(instructionSemantics, arch);
+    const capture = balancedEspCapture(sequence.instructions, arch);
+    if (capture) summary.registerTransforms[capture] = registerIdentity(arch === "x64" ? "rsp" : "esp");
     return {
       schemaVersion: SEMANTIC_SCHEMA_VERSION,
       instructionSequenceId: sequence.id,
@@ -10033,8 +10164,8 @@ var osed_bundle = (() => {
       source: sequence.source.name
     };
   }
-  function buildRopGadgetFromSequence(sequence) {
-    const semanticSummary = composeSemanticSequence(sequence);
+  function buildRopGadgetFromSequence(sequence, arch = "x86") {
+    const semanticSummary = composeSemanticSequence(sequence, arch);
     const classification = buildRopGadget(semanticSummary);
     const scoring = scoreSemanticSequence(semanticSummary, classification.categories);
     const capabilities = deriveCapabilities(semanticSummary, classification.categories);
@@ -10063,19 +10194,19 @@ var osed_bundle = (() => {
     }
     return [...byCanonicalId.values()];
   }
-  function buildRopIndexFromSequences(sequences) {
-    const gadgets = dedupeRopGadgets([...sequences].map((sequence) => buildRopGadgetFromSequence(sequence)));
+  function buildRopIndexFromSequences(sequences, arch = "x86") {
+    const gadgets = dedupeRopGadgets([...sequences].map((sequence) => buildRopGadgetFromSequence(sequence, arch)));
     const byCanonicalId = /* @__PURE__ */ new Map();
     for (const gadget of gadgets) {
       byCanonicalId.set(gadget.canonicalId, gadget);
     }
     return { gadgets, byCanonicalId };
   }
-  function buildRopIndexFromRpPlusText(text, options = {}) {
-    return buildRopIndexFromSequences(parseRpPlusSequences(text, options));
+  function buildRopIndexFromRpPlusText(text, options = {}, arch = "x86") {
+    return buildRopIndexFromSequences(parseRpPlusSequences(text, options), arch);
   }
-  function buildCapabilityIndexFromRpPlusText(text, options = {}) {
-    return buildCapabilityIndex(buildRopIndexFromRpPlusText(text, options));
+  function buildCapabilityIndexFromRpPlusText(text, options = {}, arch = "x86") {
+    return buildCapabilityIndex(buildRopIndexFromRpPlusText(text, options, arch));
   }
   function buildCapabilityIndex(index) {
     return buildCapabilities(index.gadgets);
@@ -10084,8 +10215,8 @@ var osed_bundle = (() => {
     const gadgets = dedupeRopGadgets([...indexes].flatMap((index) => index.gadgets));
     return buildCapabilities(gadgets);
   }
-  function buildCapabilityIndexFromSequences(sequences) {
-    return buildCapabilities(buildRopIndexFromSequences(sequences).gadgets);
+  function buildCapabilityIndexFromSequences(sequences, arch = "x86") {
+    return buildCapabilities(buildRopIndexFromSequences(sequences, arch).gadgets);
   }
   function filterCorpusByBadchars(corpus, badchars) {
     const { kept, removedCount } = filterGadgetsByBadchars(corpus.gadgets, badchars);
@@ -11463,10 +11594,10 @@ var osed_bundle = (() => {
         value = true ? "1.0.4" : globalThis[key2];
         break;
       case "__OSED_BUILD_TIME__":
-        value = true ? "2026-12-25T20:31:13.927Z" : globalThis[key2];
+        value = true ? "2026-12-25T21:07:32.847Z" : globalThis[key2];
         break;
       case "__OSED_GIT_COMMIT__":
-        value = true ? "cbc6b367ab07" : globalThis[key2];
+        value = true ? "f1c87166aecd" : globalThis[key2];
         break;
     }
     return typeof value === "string" && value.length > 0 ? value : fallback;
@@ -18729,8 +18860,9 @@ var osed_bundle = (() => {
       corpusOrigin = "live";
       corpusValidation = "sampled";
       corpusBadchars = Array.isArray(options.badchars) ? [...options.badchars] : [];
+      const corpusArch = archForPointerSize(getPointerSize());
       const discoveries = modules.map((module) => discoverLiveGadgets(__spreadProps(__spreadValues({}, options), { module })));
-      const discoveredIndexes = discoveries.map((discovery) => buildCapabilityIndexFromSequences(sequencesFromLiveHits(discovery.hits)));
+      const discoveredIndexes = discoveries.map((discovery) => buildCapabilityIndexFromSequences(sequencesFromLiveHits(discovery.hits), corpusArch));
       invalidateCorpusPlans();
       if (!append) resetCorpusModules();
       const indexes = append && currentRopCorpus ? [currentRopCorpus, ...discoveredIndexes] : discoveredIndexes;

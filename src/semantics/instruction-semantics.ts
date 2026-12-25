@@ -1,4 +1,5 @@
 import { canonicalizeInstruction } from "./canonicalize";
+import { type Arch, byteRegisterParent, registerOperand, registersInMemoryExpression } from "./registers";
 import {
   Confidence,
   FlowEffectKind,
@@ -39,11 +40,26 @@ interface Rule {
   evaluate(instruction: Instruction): RuleResult;
 }
 
-const REGISTERS: Register[] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
-const BYTE_REGISTER_PARENTS: Record<string, Register> = {
-  al: "eax", cl: "ecx", dl: "edx", bl: "ebx",
-  ah: "eax", ch: "ecx", dh: "edx", bh: "ebx",
-};
+// Architecture for the sequence currently being analyzed. Set at the top of
+// analyzeInstruction before any rule runs; read by the operand/memory parsing
+// helpers below. Safe as a module-level value because analysis is synchronous
+// and single-threaded. Defaults to x86 so existing callers are unchanged.
+let activeArch: Arch = "x86";
+
+// Stack-pointer / base-pointer names and native word width for the active
+// architecture. The stack-manipulation rules below are written in terms of
+// these so pop/push/ret/leave/call track the right register and slot size
+// (4 bytes on x86, 8 on x64). Read at evaluate time, so they reflect the arch
+// set at the top of analyzeInstruction.
+function stackPointer(): Register {
+  return activeArch === "x64" ? "rsp" : "esp";
+}
+function basePointer(): Register {
+  return activeArch === "x64" ? "rbp" : "ebp";
+}
+function wordSize(): number {
+  return activeArch === "x64" ? 8 : 4;
+}
 
 function makeSet<T>(exact: T[] = [], conservative: T[] = [], unknown = false): SemanticSet<T> {
   return {
@@ -100,8 +116,9 @@ function parseOperand(text: string): ParsedOperand {
     return { kind: "unknown", text: normalized };
   }
 
-  if (REGISTERS.includes(normalized as Register)) {
-    return { kind: "register", text: normalized, register: normalized as Register };
+  const register = registerOperand(normalized, activeArch);
+  if (register) {
+    return { kind: "register", text: normalized, register };
   }
 
   if (/^-?(?:0x[0-9a-f]+|\d+)$/.test(normalized)) {
@@ -116,16 +133,7 @@ function parseOperand(text: string): ParsedOperand {
 }
 
 function memoryRegisters(text: string): Register[] {
-  const expression = text.toLowerCase().match(/\[([^\]]+)\]/)?.[1];
-  if (!expression) return [];
-  const matches = expression.match(/\b(?:eax|ecx|edx|ebx|esp|ebp|esi|edi)\b/g) ?? [];
-  const registers: Register[] = [];
-  for (const register of matches) {
-    if (REGISTERS.includes(register as Register) && !registers.includes(register as Register)) {
-      registers.push(register as Register);
-    }
-  }
-  return registers;
+  return registersInMemoryExpression(text, activeArch);
 }
 
 function memoryBaseRegister(text: string): Register | undefined {
@@ -211,12 +219,12 @@ function memoryExpr(address: RegisterExpr): RegisterExpr {
 }
 
 function memoryAddressExpression(text: string): RegisterExpr | undefined {
-  const match = text.toLowerCase().match(/\[\s*([a-z]{3})(?:\s*([+-])\s*(0x[0-9a-f]+|\d+))?\s*\]/);
+  const match = text.toLowerCase().match(/\[\s*([a-z][a-z0-9]{1,3})(?:\s*([+-])\s*(0x[0-9a-f]+|\d+))?\s*\]/);
   if (!match) {
     return undefined;
   }
-  const register = match[1] as Register;
-  if (!REGISTERS.includes(register)) {
+  const register = registerOperand(match[1], activeArch);
+  if (!register) {
     return undefined;
   }
   const rawOffset = match[3] === undefined ? 0 : parseImmediateValue(match[3]);
@@ -228,7 +236,7 @@ function memoryAddressExpression(text: string): RegisterExpr | undefined {
 }
 
 function stackDeltaForRegisterImmediate(register: Register, delta: number | undefined): RuleResult["stackDelta"] {
-  return register === "esp" && delta !== undefined ? { exact: [delta] } : undefined;
+  return register === stackPointer() && delta !== undefined ? { exact: [delta] } : undefined;
 }
 
 function stackReadEvidence(text: string): string {
@@ -269,20 +277,23 @@ const RULES: Rule[] = [
       if (!isRegisterOperand(operand)) {
         return {};
       }
-      // POP into ESP loads an arbitrary dword into ESP, so the net stack delta
-      // is unknown — not +4. Keep stackDelta consistent with the ESP transform.
-      const popsEsp = operand.register === "esp";
+      // POP into the stack pointer loads an arbitrary word into it, so the net
+      // stack delta is unknown — not +wordSize. Keep stackDelta consistent with
+      // the stack-pointer transform.
+      const sp = stackPointer();
+      const word = wordSize();
+      const popsSp = operand.register === sp;
       return {
-        reads: ["esp"],
+        reads: [sp],
         writes: [operand.register],
-        stackDelta: popsEsp ? { unknown: true } : { exact: [4] },
-        memoryReads: ["[esp]"],
+        stackDelta: popsSp ? { unknown: true } : { exact: [word] },
+        memoryReads: [`[${sp}]`],
         flowEffects: [],
-        registerEffects: popsEsp
-          ? { esp: unknownExpr() }
+        registerEffects: popsSp
+          ? { [sp]: unknownExpr() }
           : {
-              [operand.register]: memoryExpr(registerExpr("esp")),
-              esp: selfPlus(4),
+              [operand.register]: memoryExpr(registerExpr(sp)),
+              [sp]: selfPlus(word),
             },
         evidence: [`POP ${operand.register} reads stack and writes ${operand.register}`],
       };
@@ -296,12 +307,14 @@ const RULES: Rule[] = [
       if (!isRegisterOperand(operand)) {
         return {};
       }
+      const sp = stackPointer();
+      const word = wordSize();
       return {
-        reads: [operand.register, "esp"],
-        writes: ["esp"],
-        stackDelta: { exact: [-4] },
-        memoryWrites: ["[esp]"],
-        registerEffects: { esp: selfPlus(-4) },
+        reads: [operand.register, sp],
+        writes: [sp],
+        stackDelta: { exact: [-word] },
+        memoryWrites: [`[${sp}]`],
+        registerEffects: { [sp]: selfPlus(-word) },
         evidence: [`PUSH ${operand.register} decrements stack pointer`],
       };
     },
@@ -312,12 +325,14 @@ const RULES: Rule[] = [
     evaluate: (instruction) => {
       const operand = parseOperand(instruction.operands[0]);
       if (operand.kind !== "immediate") return {};
+      const sp = stackPointer();
+      const word = wordSize();
       return {
-        reads: ["esp"],
-        writes: ["esp"],
-        stackDelta: { exact: [-4] },
-        memoryWrites: ["[esp]"],
-        registerEffects: { esp: selfPlus(-4) },
+        reads: [sp],
+        writes: [sp],
+        stackDelta: { exact: [-word] },
+        memoryWrites: [`[${sp}]`],
+        registerEffects: { [sp]: selfPlus(-word) },
         evidence: [`PUSH ${operand.text} decrements stack pointer`],
       };
     },
@@ -326,17 +341,19 @@ const RULES: Rule[] = [
     name: "ret",
     match: (instruction) => instruction.mnemonic === "ret",
     evaluate: (instruction) => {
+      const sp = stackPointer();
+      const word = wordSize();
       const imm = immediateOperand(instruction);
-      const delta = imm === undefined ? 4 : 4 + imm;
+      const delta = imm === undefined ? word : word + imm;
       const evidence = imm === undefined
         ? ["RET pops return address"]
         : [`RET ${imm} adjusts stack by ${delta}`];
       return {
-        reads: ["esp"],
-        writes: ["esp"],
+        reads: [sp],
+        writes: [sp],
         stackDelta: { exact: [delta] },
         flowEffects: ["RETURN"],
-        registerEffects: { esp: selfPlus(delta) },
+        registerEffects: { [sp]: selfPlus(delta) },
         evidence,
       };
     },
@@ -379,12 +396,12 @@ const RULES: Rule[] = [
     evaluate: (instruction) => {
       const left = parseOperand(instruction.operands[0]);
       const right = instruction.operands[1].trim().toLowerCase();
-      const source = BYTE_REGISTER_PARENTS[right];
+      const source = byteRegisterParent(right, activeArch);
       if (left.kind !== "memory" || !/^byte(?: ptr)?\s+\[/.test(left.text) || !source) return {};
       const addressRegisters = memoryRegisters(left.text);
       return {
         reads: [source, ...addressRegisters],
-        writes: addressRegisters[0] === "esp" ? ["esp"] : [],
+        writes: addressRegisters[0] === stackPointer() ? [stackPointer()] : [],
         memoryWrites: [left.text],
         evidence: [`MOV ${left.text}, ${right}`],
       };
@@ -395,7 +412,7 @@ const RULES: Rule[] = [
     match: (instruction) => instruction.mnemonic === "mov" && instruction.operands.length === 2,
     evaluate: (instruction) => {
       const destination = instruction.operands[0].trim().toLowerCase();
-      const parent = BYTE_REGISTER_PARENTS[destination];
+      const parent = byteRegisterParent(destination, activeArch);
       const right = parseOperand(instruction.operands[1]);
       if (!parent || right.kind !== "memory" || !/^byte(?: ptr)?\s+\[/.test(right.text)) return {};
       return {
@@ -440,7 +457,7 @@ const RULES: Rule[] = [
       const base = addressRegisters[0];
       return {
         reads: [right.register, ...addressRegisters],
-        writes: base === "esp" ? ["esp"] : [],
+        writes: base === stackPointer() ? [stackPointer()] : [],
         memoryWrites: [left.text],
         evidence: [`MOV ${left.text}, ${right.register}`],
       };
@@ -800,17 +817,22 @@ const RULES: Rule[] = [
   {
     name: "leave",
     match: (instruction) => instruction.mnemonic === "leave",
-    evaluate: () => ({
-      reads: ["ebp", "esp"],
-      writes: ["esp", "ebp"],
-      stackDelta: { conservative: [4] },
-      memoryReads: ["[ebp]"],
-      registerEffects: {
-        esp: registerExpr("ebp", 4),
-        ebp: memoryExpr(registerExpr("ebp")),
-      },
-      evidence: ["LEAVE restores frame and pops saved base pointer"],
-    }),
+    evaluate: () => {
+      const sp = stackPointer();
+      const bp = basePointer();
+      const word = wordSize();
+      return {
+        reads: [bp, sp],
+        writes: [sp, bp],
+        stackDelta: { conservative: [word] },
+        memoryReads: [`[${bp}]`],
+        registerEffects: {
+          [sp]: registerExpr(bp, word),
+          [bp]: memoryExpr(registerExpr(bp)),
+        },
+        evidence: ["LEAVE restores frame and pops saved base pointer"],
+      };
+    },
   },
   {
     name: "call",
@@ -818,13 +840,15 @@ const RULES: Rule[] = [
     evaluate: (instruction) => {
       const operand = parseOperand(instruction.operands[0]);
       const addressRegisters = operand.kind === "memory" ? memoryRegisters(operand.text) : [];
+      const sp = stackPointer();
+      const word = wordSize();
       return {
         reads: operand.kind === "register" ? [operand.register!] : addressRegisters,
-        writes: ["esp"],
-        stackDelta: { exact: [-4] },
+        writes: [sp],
+        stackDelta: { exact: [-word] },
         memoryReads: operand.kind === "memory" ? [operand.text] : [],
         flowEffects: ["CALL"],
-        registerEffects: { esp: selfPlus(-4) },
+        registerEffects: { [sp]: selfPlus(-word) },
         evidence: [`CALL ${instruction.operands.join(", ")}`],
       };
     },
@@ -882,7 +906,8 @@ function fromRuleResult(instruction: Instruction, index: number, result: RuleRes
   };
 }
 
-export function analyzeInstruction(instruction: Instruction, index: number): InstructionSemantic {
+export function analyzeInstruction(instruction: Instruction, index: number, arch: Arch = "x86"): InstructionSemantic {
+  activeArch = arch;
   for (const rule of RULES) {
     if (!rule.match(instruction)) {
       continue;

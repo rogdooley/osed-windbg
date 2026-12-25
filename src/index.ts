@@ -59,6 +59,7 @@ import { rankApiCandidates, buildBestApiResolution, buildCapabilityIndexFromRpPl
 import { buildExploitFrame } from "./rop/exploit_frame";
 import { verifyChain, parseManualChain, type VerificationReport } from "./rop/chain_verifier";
 import { discoverLiveGadgets, type LiveDiscoveryOptions } from "./analysis/live_gadgets";
+import { archForPointerSize } from "./semantics/registers";
 import { findModuleByAddress, listModulesWithMitigations } from "./commands/modules";
 import { sequencesFromLiveHits } from "./semantics/live-provider";
 import { RPPlusProviderOptions } from "./semantics/rpplus-provider";
@@ -705,9 +706,10 @@ function bindApi(): OsedApi {
     corpusOrigin = "live";
     corpusValidation = "sampled";
     corpusBadchars = Array.isArray(options.badchars) ? [...options.badchars] : [];
+    const corpusArch = archForPointerSize(getPointerSize());
     const discoveries = modules.map((module) => discoverLiveGadgets({ ...options, module }));
     const discoveredIndexes = discoveries.map((discovery) =>
-      buildCapabilityIndexFromSequences(sequencesFromLiveHits(discovery.hits)));
+      buildCapabilityIndexFromSequences(sequencesFromLiveHits(discovery.hits), corpusArch));
     invalidateCorpusPlans();
     if (!append) resetCorpusModules();
     const indexes = append && currentRopCorpus

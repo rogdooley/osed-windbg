@@ -20,6 +20,7 @@ export * from "./proof";
 export * from "./corpus_store";
 
 import { canonicalizeSequenceForPolicy, composeSemanticSequence } from "../semantics/compose";
+import { type Arch } from "../semantics/registers";
 import { InstructionSequence, InstructionSequenceSource } from "../semantics/types";
 import { InstructionSequenceProvider } from "../semantics/provider";
 import { RPPlusProviderOptions, parseRpPlusSequences } from "../semantics/rpplus-provider";
@@ -42,8 +43,8 @@ function locationFromSequence(sequence: InstructionSequence) {
   };
 }
 
-export function buildRopGadgetFromSequence(sequence: InstructionSequence): RopGadget {
-  const semanticSummary = composeSemanticSequence(sequence);
+export function buildRopGadgetFromSequence(sequence: InstructionSequence, arch: Arch = "x86"): RopGadget {
+  const semanticSummary = composeSemanticSequence(sequence, arch);
   const classification = buildRopGadget(semanticSummary);
   const scoring = scoreSemanticSequence(semanticSummary, classification.categories);
   const capabilities = deriveCapabilities(semanticSummary, classification.categories);
@@ -74,8 +75,8 @@ export function dedupeRopGadgets(gadgets: RopGadget[]): RopGadget[] {
   return [...byCanonicalId.values()];
 }
 
-export function buildRopIndexFromSequences(sequences: Iterable<InstructionSequence>): RopIndex {
-  const gadgets = dedupeRopGadgets([...sequences].map((sequence) => buildRopGadgetFromSequence(sequence)));
+export function buildRopIndexFromSequences(sequences: Iterable<InstructionSequence>, arch: Arch = "x86"): RopIndex {
+  const gadgets = dedupeRopGadgets([...sequences].map((sequence) => buildRopGadgetFromSequence(sequence, arch)));
   const byCanonicalId = new Map<string, RopGadget>();
   for (const gadget of gadgets) {
     byCanonicalId.set(gadget.canonicalId, gadget);
@@ -91,12 +92,12 @@ export async function buildRopIndexFromProvider(provider: InstructionSequencePro
   return buildRopIndexFromSequences(sequences);
 }
 
-export function buildRopIndexFromRpPlusText(text: string, options: RPPlusProviderOptions = {}): RopIndex {
-  return buildRopIndexFromSequences(parseRpPlusSequences(text, options));
+export function buildRopIndexFromRpPlusText(text: string, options: RPPlusProviderOptions = {}, arch: Arch = "x86"): RopIndex {
+  return buildRopIndexFromSequences(parseRpPlusSequences(text, options), arch);
 }
 
-export function buildCapabilityIndexFromRpPlusText(text: string, options: RPPlusProviderOptions = {}) {
-  return buildCapabilityIndex(buildRopIndexFromRpPlusText(text, options));
+export function buildCapabilityIndexFromRpPlusText(text: string, options: RPPlusProviderOptions = {}, arch: Arch = "x86") {
+  return buildCapabilityIndex(buildRopIndexFromRpPlusText(text, options, arch));
 }
 
 export function buildCapabilityIndex(index: RopIndex) {
@@ -116,8 +117,8 @@ export function mergeCapabilityIndexes(indexes: Iterable<ReturnType<typeof build
   return buildCapabilities(gadgets);
 }
 
-export function buildCapabilityIndexFromSequences(sequences: Iterable<InstructionSequence>) {
-  return buildCapabilities(buildRopIndexFromSequences(sequences).gadgets);
+export function buildCapabilityIndexFromSequences(sequences: Iterable<InstructionSequence>, arch: Arch = "x86") {
+  return buildCapabilities(buildRopIndexFromSequences(sequences, arch).gadgets);
 }
 
 export function filterCorpusByBadchars(

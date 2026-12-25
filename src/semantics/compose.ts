@@ -13,8 +13,7 @@ import {
   SemanticSet,
   SEMANTIC_SCHEMA_VERSION,
 } from "./types";
-
-const REGISTERS: Register[] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
+import { type Arch, canonicalRegisters } from "./registers";
 
 function makeSet<T>(exact: T[] = [], conservative: T[] = [], unknown = false): SemanticSet<T> {
   return {
@@ -64,8 +63,8 @@ function registerIdentity(register: Register): RegisterExpr {
   return { kind: "affine", base: register, offset: { kind: "constant", value: 0 } };
 }
 
-function initialRegisterTransforms(): RegisterTransformMap {
-  return Object.fromEntries(REGISTERS.map((register) => [register, registerIdentity(register)])) as RegisterTransformMap;
+function initialRegisterTransforms(arch: Arch = "x86"): RegisterTransformMap {
+  return Object.fromEntries(canonicalRegisters(arch).map((register) => [register, registerIdentity(register)])) as RegisterTransformMap;
 }
 
 function unknownExpr(): RegisterExpr {
@@ -135,15 +134,22 @@ function substituteExpr(expr: RegisterExpr, state: RegisterTransformMap, target?
       ? { kind: "affine" as const, base: "none" as const, offset: { kind: "constant" as const, value: 0 } }
       : state[expr.base];
 
+  // A base register outside the tracked set (e.g. an effect referencing a
+  // register the current architecture's state does not initialize) is
+  // unresolvable: fail safe to unknown rather than crashing on an undefined.
+  if (!baseExpr) {
+    return unknownExpr();
+  }
+
   return addOffset(baseExpr, expr.offset);
 }
 
-function aggregateRegisterTransforms(instructionSemantics: SemanticSequence["instructionSemantics"]): RegisterTransformMap {
-  let state = initialRegisterTransforms();
+function aggregateRegisterTransforms(instructionSemantics: SemanticSequence["instructionSemantics"], arch: Arch = "x86"): RegisterTransformMap {
+  let state = initialRegisterTransforms(arch);
 
   for (const step of instructionSemantics) {
     if (step.registerEffectsUnknown) {
-      state = Object.fromEntries(REGISTERS.map((register) => [register, unknownExpr()])) as RegisterTransformMap;
+      state = Object.fromEntries(canonicalRegisters(arch).map((register) => [register, unknownExpr()])) as RegisterTransformMap;
       continue;
     }
 
@@ -161,16 +167,17 @@ function aggregateRegisterTransforms(instructionSemantics: SemanticSequence["ins
 // `push esp` stores the entry ESP at the temporary top-of-stack; a later pop
 // into a register recovers it only when no intervening instruction touches ESP
 // or that stack slot. This deliberately fails closed for nested stack activity.
-function balancedEspCapture(instructions: InstructionSequence["instructions"]): Register | undefined {
+function balancedEspCapture(instructions: InstructionSequence["instructions"], arch: Arch = "x86"): Register | undefined {
+  const sp = arch === "x64" ? "rsp" : "esp";
   for (let start = 0; start < instructions.length; start += 1) {
     const first = instructions[start];
-    if (first.mnemonic !== "push" || first.operands[0]?.trim().toLowerCase() !== "esp") continue;
+    if (first.mnemonic !== "push" || first.operands[0]?.trim().toLowerCase() !== sp) continue;
     for (let index = start + 1; index < instructions.length; index += 1) {
       const current = instructions[index];
       const mnemonic = current.mnemonic.toLowerCase();
       const operands = current.operands.map((operand) => operand.trim().toLowerCase());
-      if (mnemonic === "pop" && operands.length === 1 && operands[0] !== "esp") return operands[0] as Register;
-      if (mnemonic === "push" || mnemonic === "pop" || mnemonic === "ret" || operands.some((operand) => operand.includes("esp") || operand.includes("[esp"))) break;
+      if (mnemonic === "pop" && operands.length === 1 && operands[0] !== sp) return operands[0] as Register;
+      if (mnemonic === "push" || mnemonic === "pop" || mnemonic === "ret" || operands.some((operand) => operand.includes(sp))) break;
     }
   }
   return undefined;
@@ -247,8 +254,8 @@ function fieldFromExact<T>(exact: T[], evidence: string[]): SemanticField<T> {
   return makeField(exact, [], false, evidence);
 }
 
-export function composeSemanticSequence(sequence: InstructionSequence): SemanticSequence {
-  const instructionSemantics = sequence.instructions.map((instruction, index) => analyzeInstruction(instruction, index));
+export function composeSemanticSequence(sequence: InstructionSequence, arch: Arch = "x86"): SemanticSequence {
+  const instructionSemantics = sequence.instructions.map((instruction, index) => analyzeInstruction(instruction, index, arch));
   const summary = makeSummary();
 
   for (const semantic of instructionSemantics) {
@@ -262,9 +269,9 @@ export function composeSemanticSequence(sequence: InstructionSequence): Semantic
   }
 
   summary.stackDelta = aggregateStackDelta(instructionSemantics);
-  summary.registerTransforms = aggregateRegisterTransforms(instructionSemantics);
-  const capture = balancedEspCapture(sequence.instructions);
-  if (capture) summary.registerTransforms[capture] = registerIdentity("esp");
+  summary.registerTransforms = aggregateRegisterTransforms(instructionSemantics, arch);
+  const capture = balancedEspCapture(sequence.instructions, arch);
+  if (capture) summary.registerTransforms[capture] = registerIdentity(arch === "x64" ? "rsp" : "esp");
 
   return {
     schemaVersion: SEMANTIC_SCHEMA_VERSION,

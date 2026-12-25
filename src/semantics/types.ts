@@ -4,7 +4,13 @@ export type SchemaVersion = typeof SEMANTIC_SCHEMA_VERSION;
 
 export type Confidence = "EXACT" | "CONSERVATIVE" | "UNKNOWN";
 
+// Canonical general-purpose registers. The engine tracks the architecture's
+// full-width register as the canonical key: the 32-bit set on x86, the 64-bit
+// set on x64. Sub-registers normalize to their canonical parent (see
+// registers.ts). The type is the union of both arches; which subset is active
+// is chosen per-sequence by architecture.
 export type Register =
+  // x86 (also the 32-bit sub-registers of the x64 set)
   | "eax"
   | "ecx"
   | "edx"
@@ -12,7 +18,24 @@ export type Register =
   | "esp"
   | "ebp"
   | "esi"
-  | "edi";
+  | "edi"
+  // x64 canonical 64-bit registers
+  | "rax"
+  | "rcx"
+  | "rdx"
+  | "rbx"
+  | "rsp"
+  | "rbp"
+  | "rsi"
+  | "rdi"
+  | "r8"
+  | "r9"
+  | "r10"
+  | "r11"
+  | "r12"
+  | "r13"
+  | "r14"
+  | "r15";
 
 export type FlowEffectKind = "RETURN" | "CALL" | "JUMP";
 
