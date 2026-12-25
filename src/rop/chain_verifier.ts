@@ -70,6 +70,7 @@ export interface RuntimeReport {
   finalRegisters: TraceRegisterState;
   registerClobbers: string[];          // regs written then overwritten before use
   assumptions: string[];
+  semanticGaps: string[];              // gadgets the semantic engine cannot fully model
 }
 
 export interface VerificationReport {
@@ -239,7 +240,7 @@ interface GadgetInfo {
   instructions: Array<{ mnemonic: string; operands: string[]; normalizedText?: string; originalText: string }>;
 }
 
-function lookupGadgetByAddress(corpus: CapabilityIndex, address: bigint): GadgetInfo | undefined {
+function lookupGadgetByAddress(corpus: CapabilityIndex, address: bigint): RopGadget | undefined {
   for (const g of corpus.gadgets) {
     for (const loc of g.locations) {
       if (loc.virtualAddress !== undefined && BigInt(loc.virtualAddress) === address) {
@@ -248,6 +249,28 @@ function lookupGadgetByAddress(corpus: CapabilityIndex, address: bigint): Gadget
     }
   }
   return undefined;
+}
+
+// The hand-rolled per-mnemonic simulation below is a convenience trace, not the
+// authority on a gadget's effects. The semantic engine (composeSemanticSequence)
+// is. When a corpus gadget's semantic summary cannot fully model its own
+// register/flow/stack effects — an unsupported instruction, an unknown flow
+// target, or an unknown stack delta — the hand-trace may read as more certain
+// than it should (the exact gadget-value-survival trap). Surface that gap so the
+// verifier never presents an optimistic trace as settled. Mirrors predictor's
+// semanticIncomplete() so both paths judge "is this gadget fully modeled?" the
+// same way.
+function semanticModelGap(gadget: RopGadget): string | undefined {
+  const semantic = gadget.semanticSummary;
+  // No semantic summary means the engine never modeled this gadget (e.g. a
+  // hand-built gadget outside the normal scan pipeline); we cannot assert a gap.
+  if (!semantic?.summary || !semantic.instructionSemantics) return undefined;
+  const reasons: string[] = [];
+  if (semantic.summary.flowEffects.values.unknown) reasons.push("unknown control-flow target");
+  if (semantic.summary.stackDelta.values.unknown) reasons.push("unknown stack delta");
+  if (semantic.instructionSemantics.some((entry) => !entry.supported)) reasons.push("unsupported instruction");
+  if (reasons.length === 0) return undefined;
+  return `semantic engine cannot fully model this gadget (${reasons.join(", ")}); hand-trace register effects below may be optimistic — confirm in WinDbg`;
 }
 
 function cloneRegs(regs: TraceRegisterState): TraceRegisterState {
@@ -396,6 +419,7 @@ function analyzeRuntime(input: VerifyInput): RuntimeReport {
       finalRegisters: {},
       registerClobbers: [],
       assumptions: [],
+      semanticGaps: [],
     };
   }
 
@@ -404,6 +428,7 @@ function analyzeRuntime(input: VerifyInput): RuntimeReport {
 
   const trace: TraceStep[] = [];
   const assumptions: string[] = [];
+  const semanticGaps: string[] = [];
   const registerWrites: Map<string, number[]> = new Map();
 
   let i = 0;
@@ -451,6 +476,14 @@ function analyzeRuntime(input: VerifyInput): RuntimeReport {
 
       const { consumed, sideEffects, popTargets } = simulateGadget(gadget, regs, steps, i);
 
+      // Semantic engine is the authority on this gadget's effects; record where
+      // it cannot fully model them so the hand-trace is not over-trusted.
+      const gap = semanticModelGap(gadget);
+      if (gap) {
+        const scoped = `step ${i} (${dword}): ${gap}`;
+        semanticGaps.push(scoped);
+      }
+
       // Track register writes for clobber detection
       for (const { reg, stepIndex } of popTargets) {
         const writes = registerWrites.get(reg) ?? [];
@@ -474,7 +507,7 @@ function analyzeRuntime(input: VerifyInput): RuntimeReport {
         kind: "gadget",
         registersAfter: cloneRegs(regs),
         sideEffects,
-        notes: [],
+        notes: gap ? [gap] : [],
       });
 
       // Emit trace entries for popped operands
@@ -556,6 +589,9 @@ function analyzeRuntime(input: VerifyInput): RuntimeReport {
     !lookupGadgetByAddress(corpus, s.address))) {
     assumptions.push("Some gadget addresses not found in corpus — trace may be incomplete");
   }
+  if (semanticGaps.length > 0) {
+    assumptions.push(`${semanticGaps.length} gadget(s) not fully modeled by the semantic engine — hand-trace may be optimistic (see semanticGaps)`);
+  }
 
   return {
     available: true,
@@ -563,6 +599,7 @@ function analyzeRuntime(input: VerifyInput): RuntimeReport {
     finalRegisters: cloneRegs(regs),
     registerClobbers: clobbers,
     assumptions,
+    semanticGaps,
   };
 }
 

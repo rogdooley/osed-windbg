@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { verifyChain, parseManualChain, type VerifyInput } from "../src/rop/chain_verifier";
+import { buildCapabilityIndexFromRpPlusText } from "../src/rop";
 import type { ChainStep } from "../src/rop/chain";
 import type { CapabilityIndex } from "../src/rop/capabilities";
 import type { RopGadget } from "../src/rop/types";
@@ -798,5 +799,45 @@ describe("verifyChain — builder integration", () => {
     // Trace should contain both gadget and pop-operand entries
     expect(report.runtime.trace.some(t => t.kind === "gadget")).toBe(true);
     expect(report.runtime.trace.some(t => t.kind === "pop-operand")).toBe(true);
+  });
+});
+
+describe("verifyChain — semantic engine as arbiter", () => {
+  // Build a corpus through the real pipeline so gadgets carry genuine
+  // semanticSummary data (unlike the mock corpus helper above).
+  function realCorpus(rpPlusText: string): CapabilityIndex {
+    return buildCapabilityIndexFromRpPlusText(rpPlusText);
+  }
+
+  test("flags a gadget the semantic engine cannot fully model", () => {
+    // `imul` is not a modeled instruction, so the engine reports an unsupported
+    // instruction / unknown semantics for this gadget.
+    const corpus = realCorpus("0x11111111: imul eax, eax ; ret ;  (1 found)\n");
+    const report = verifyChain({
+      steps: [gadgetStep(0x11111111, "unsupported-instruction gadget")],
+      badchars: [],
+      corpus,
+    });
+
+    expect(report.runtime.available).toBe(true);
+    expect(report.runtime.semanticGaps.length).toBeGreaterThan(0);
+    expect(report.runtime.semanticGaps[0]).toContain("0x11111111");
+    expect(report.runtime.semanticGaps[0].toLowerCase()).toContain("semantic engine");
+    // The gap is surfaced on the trace step itself and summarized in assumptions.
+    const gadgetTrace = report.runtime.trace.find(t => t.kind === "gadget");
+    expect(gadgetTrace?.notes.some(n => n.toLowerCase().includes("optimistic"))).toBe(true);
+    expect(report.runtime.assumptions.some(a => a.includes("not fully modeled"))).toBe(true);
+  });
+
+  test("does not flag a cleanly modeled gadget", () => {
+    const corpus = realCorpus("0x22222222: pop eax ; ret ;  (1 found)\n");
+    const report = verifyChain({
+      steps: [gadgetStep(0x22222222, "clean pop"), valueStep(0xdeadbeef, "popped value")],
+      badchars: [],
+      corpus,
+    });
+
+    expect(report.runtime.available).toBe(true);
+    expect(report.runtime.semanticGaps).toEqual([]);
   });
 });

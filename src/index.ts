@@ -45,7 +45,7 @@ import { createRopTemplateCommand } from "./commands/rop_template";
 import { createCodeCavesCommand } from "./commands/code_caves";
 import { createFmtCommands } from "./commands/fmtstr";
 import { createShellcodeNamespace } from "./shellcode";
-import { buildBestApiResolution, buildCapabilityIndexFromRpPlusText, buildCapabilityIndexFromSequences, classifyPivotSource, dwordIsByteSafe, emissionRows, exportCorpus, filterCorpusByBadchars, firstKnownAddress, fixRetImmPadding, formatChainPython, formatExportPython, gadgetSequence, hex32, importCorpus, mergeCapabilityIndexes, normalizeExploitStrategy, planExploitStrategy, planRegisterSetup, planVirtualAlloc, planVirtualAllocFrame, planVirtualProtect, planVirtualProtectFrame, planWriteProcessMemory, planWriteProcessMemoryFrame, planRegisterSetupPacking, planWriteFrame, planSlotDispatch, retImmBytes, validateCorpus, type CorpusFingerprint, type ImportedCorpus, type FrameWord, type SlotDispatchPlan, RankedSemanticEmitter, solveValue, solveAllRecipes, gadgetEffects, strategyPlanRows, summarizeCapabilities, synthesize, synthesisRows, type ApiResolutionMode, type CapabilityIndex, type ChainTarget, type ControlMechanism, type EmissionResult, type ExploitState, type ExportableEmission, type ExportableSynthesis, type FlatFramePlan, type RegisterState, type RopQuery, type RopStrategyPlan, type SynthesisResult, type ValueRecipe, type VirtualAllocFrameParams, type VirtualAllocParams, type VirtualProtectFrameParams, type VirtualProtectParams, type WriteProcessMemoryFrameParams, type WriteProcessMemoryParams } from "./rop";
+import { rankApiCandidates, buildBestApiResolution, buildCapabilityIndexFromRpPlusText, buildCapabilityIndexFromSequences, classifyPivotSource, dwordIsByteSafe, emissionRows, exportCorpus, filterCorpusByBadchars, firstKnownAddress, fixRetImmPadding, formatChainPython, formatExportPython, gadgetSequence, hex32, importCorpus, mergeCapabilityIndexes, normalizeExploitStrategy, planExploitStrategy, planRegisterSetup, planVirtualAlloc, planVirtualAllocFrame, planVirtualProtect, planVirtualProtectFrame, planWriteProcessMemory, planWriteProcessMemoryFrame, planRegisterSetupPacking, planWriteFrame, planSlotDispatch, retImmBytes, validateCorpus, type CorpusFingerprint, type ImportedCorpus, type FrameWord, type SlotDispatchPlan, RankedSemanticEmitter, solveValue, solveAllRecipes, gadgetEffects, strategyPlanRows, summarizeCapabilities, synthesize, synthesisRows, type ApiResolutionMode, type CapabilityIndex, type ChainTarget, type ControlMechanism, type EmissionResult, type ExploitState, type ExportableEmission, type ExportableSynthesis, type FlatFramePlan, type RegisterState, type RopQuery, type RopStrategyPlan, type SynthesisResult, type ValueRecipe, type VirtualAllocFrameParams, type VirtualAllocParams, type VirtualProtectFrameParams, type VirtualProtectParams, type WriteProcessMemoryFrameParams, type WriteProcessMemoryParams } from "./rop";
 import { buildExploitFrame } from "./rop/exploit_frame";
 import { verifyChain, parseManualChain, type VerificationReport } from "./rop/chain_verifier";
 import { discoverLiveGadgets, type LiveDiscoveryOptions } from "./analysis/live_gadgets";
@@ -101,6 +101,11 @@ interface CorpusModuleEntry {
 let corpusModules: CorpusModuleEntry[] = [];
 const ropEmitter = new RankedSemanticEmitter();
 let cachedExploitState: ExploitState | undefined;
+// EIP overwrite offset captured by the most recent successful triage (from its
+// cyclic/MSF pattern match). rop.generate falls back to this when the caller
+// does not pass an explicit offset, so a triage -> generate flow carries it
+// through instead of emitting `offset = 0  # TODO`.
+let cachedEipOffset: number | undefined;
 let proofSessionStore = new ProofSessionStore();
 let lastGeneratedProofInput: ProofPlanInput | undefined;
 const NO_ROP_CORPUS_MESSAGE = "No active ROP corpus. Run rop.scan(...) or rop.scan_live(...), or validate an imported corpus with rop.corpus.validate().";
@@ -464,7 +469,11 @@ function bindApi(): OsedApi {
     const result = registry.execute(commandName, normalizeInvocation(commandName, args));
     lastResult = result;
     if (commandName === "triage" && result.success && result.findings.length > 0) {
-      cachedExploitState = buildExploitStateFromTriage(result.findings[0] as Record<string, unknown>);
+      const triageFindings = result.findings[0] as Record<string, unknown>;
+      cachedExploitState = buildExploitStateFromTriage(triageFindings);
+      const triageControl = triageFindings.control as Record<string, unknown> | undefined;
+      const triageOffset = triageControl?.offset;
+      cachedEipOffset = typeof triageOffset === "number" ? triageOffset : undefined;
     }
     if (!result.success) {
       for (const error of result.errors) {
@@ -2694,54 +2703,10 @@ function bindApi(): OsedApi {
       out.section("API Auto-Selection");
       out.info("Evaluating DEP bypass candidates...");
 
-      interface ApiCandidate {
-        api: string;
-        iatSlot?: number;
-        slotClean: boolean;
-        argCount: number;
-        reason: string;
-        score: number;
-      }
-      const candidates: ApiCandidate[] = [];
-
-      for (const apiName of DEP_BYPASS_APIS) {
+      const candidates = rankApiCandidates(DEP_BYPASS_APIS, (apiName) => {
         const slot = discoverIatSlot(apiName);
-        const argCount = { VirtualProtect: 4, VirtualAlloc: 4, WriteProcessMemory: 5, VirtualProtectEx: 5, VirtualAllocEx: 5, WinExec: 2 }[apiName] ?? 0;
-        const slotClean = slot !== undefined ? isDwordBadcharFree(slot, badchars) : false;
-
-        let score = 0;
-        const reasons: string[] = [];
-
-        if (slot !== undefined) {
-          score += 50;
-          reasons.push("IAT slot found");
-          if (slotClean) {
-            score += 20;
-            reasons.push("slot address badchar-free");
-          } else {
-            score -= 10;
-            reasons.push("slot address contains badchar(s)");
-          }
-        } else {
-          reasons.push("IAT slot NOT found");
-        }
-
-        // Prefer simpler APIs (fewer args = shorter chain = less room for error)
-        score += Math.max(0, 10 - argCount * 2);
-        if (argCount <= 4) reasons.push(`${argCount} args (compact frame)`);
-        else reasons.push(`${argCount} args`);
-
-        // VirtualAlloc is most commonly taught/used in OSED
-        if (apiName === "VirtualAlloc") { score += 5; reasons.push("preferred default"); }
-
-        // Ex variants are less common in imports
-        if (apiName.endsWith("Ex")) { score -= 5; reasons.push("Ex variant (less common)"); }
-
-        candidates.push({ api: apiName, iatSlot: slot, slotClean, argCount, reason: reasons.join("; "), score });
-      }
-
-      // Sort by score descending
-      candidates.sort((a, b) => b.score - a.score);
+        return { slot, slotClean: slot !== undefined ? isDwordBadcharFree(slot, badchars) : false };
+      });
 
       // Report all candidates
       for (const c of candidates) {
@@ -2749,7 +2714,7 @@ function bindApi(): OsedApi {
           ? `${hex32(c.iatSlot)}${c.slotClean ? "" : " [BADCHAR]"}`
           : "not found";
         const marker = c === candidates[0] ? " ← SELECTED" : "";
-        out.info(`  ${c.api.padEnd(20)} IAT: ${status.padEnd(24)} Score: ${String(c.score).padStart(3)}  (${c.reason})${marker}`);
+        out.info(`  ${c.api.padEnd(20)} IAT: ${status.padEnd(24)} Score: ${String(c.score).padStart(3)}  (${c.reasons.join("; ")})${marker}`);
       }
 
       const best = candidates[0];
@@ -2805,6 +2770,7 @@ function bindApi(): OsedApi {
         : String(options.buf).trim();
       out.info(`Buffer: ${bufAddr} (user-supplied)`);
     } else {
+      let bufDiscoveryError: string | undefined;
       try {
         const cavesResult = registry.execute("code_caves", {
           module: options.module,
@@ -2828,9 +2794,14 @@ function bindApi(): OsedApi {
             out.warn("Code caves found but none writable — use buf parameter or verify with !vprot");
           }
         }
-      } catch { /* fall through */ }
+      } catch (err) {
+        // code_caves itself threw (e.g. module not resolvable); fall through to
+        // the manual-buffer path below, but keep the reason for debugging.
+        bufDiscoveryError = err instanceof Error ? err.message : String(err);
+      }
       if (!bufAddr) {
-        allWarnings.push("Could not auto-discover writable buffer. Pass buf address, or run: dx @$osed().code_caves(module)");
+        const reason = bufDiscoveryError ? ` (code_caves error: ${bufDiscoveryError})` : "";
+        allWarnings.push(`Could not auto-discover writable buffer${reason}. Pass buf address, or run: dx @$osed().code_caves(module)`);
         out.warn("Writable buffer not found — use buf parameter or run code_caves()");
         bufAddr = "BUF";
       }
@@ -2955,6 +2926,8 @@ function bindApi(): OsedApi {
     pythonLines.push(`total_length = 5000             # TODO: set buffer size`);
     if (options.offset !== undefined) {
       pythonLines.push(`offset = ${Number(options.offset)}                  # EIP offset from triage/pattern_offset`);
+    } else if (cachedEipOffset !== undefined) {
+      pythonLines.push(`offset = ${cachedEipOffset}                  # EIP offset auto-captured from last triage() pattern match — verify`);
     } else {
       pythonLines.push(`offset = 0                     # TODO: set EIP offset from triage/pattern_offset`);
     }
@@ -3253,6 +3226,16 @@ function bindApi(): OsedApi {
         }
       }
 
+      // Semantic model gaps — gadgets the semantic engine (the authority on
+      // gadget effects) could not fully model, so the hand-trace above may be
+      // optimistic for those steps. Surfaced prominently, not buried in notes.
+      if (report.runtime.semanticGaps.length > 0) {
+        out.section("Semantic Model Gaps");
+        for (const gapNote of report.runtime.semanticGaps) {
+          out.warn(`  ${gapNote}`);
+        }
+      }
+
       for (const a of report.runtime.assumptions) {
         out.info(`  Assumption: ${a}`);
       }
@@ -3265,7 +3248,7 @@ function bindApi(): OsedApi {
       : hasNotChecked ? "INCOMPLETE"
       : "PASS";
     const runtimeStatus = report.runtime.available
-      ? (report.runtime.registerClobbers.length > 0 ? "WARN" : "OK")
+      ? (report.runtime.registerClobbers.length > 0 || report.runtime.semanticGaps.length > 0 ? "WARN" : "OK")
       : "N/A";
 
     const rows = [{

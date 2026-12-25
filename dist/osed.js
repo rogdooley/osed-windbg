@@ -5915,6 +5915,51 @@ var osed_bundle = (() => {
     return selected ? { candidate: selected.candidate, plan: selected.plan, attempts } : { attempts };
   }
 
+  // src/rop/api_select.ts
+  var DEP_BYPASS_API_ARG_COUNTS = {
+    VirtualProtect: 4,
+    VirtualAlloc: 4,
+    WriteProcessMemory: 5,
+    VirtualProtectEx: 5,
+    VirtualAllocEx: 5,
+    WinExec: 2
+  };
+  function scoreApiCandidate(api, iatSlot, slotClean, argCount) {
+    let score = 0;
+    const reasons = [];
+    if (iatSlot !== void 0) {
+      score += 50;
+      reasons.push("IAT slot found");
+      if (slotClean) {
+        score += 20;
+        reasons.push("slot address badchar-free");
+      } else {
+        score -= 10;
+        reasons.push("slot address contains badchar(s)");
+      }
+    } else {
+      reasons.push("IAT slot NOT found");
+    }
+    score += Math.max(0, 10 - argCount * 2);
+    reasons.push(argCount <= 4 ? `${argCount} args (compact frame)` : `${argCount} args`);
+    if (api === "VirtualAlloc") {
+      score += 5;
+      reasons.push("preferred default");
+    }
+    if (api.endsWith("Ex")) {
+      score -= 5;
+      reasons.push("Ex variant (less common)");
+    }
+    return { api, iatSlot, slotFound: iatSlot !== void 0, slotClean, argCount, score, reasons };
+  }
+  function rankApiCandidates(apis, resolve, argCounts = DEP_BYPASS_API_ARG_COUNTS) {
+    return apis.map((api) => {
+      var _a;
+      const { slot, slotClean } = resolve(api);
+      return scoreApiCandidate(api, slot, slotClean, (_a = argCounts[api]) != null ? _a : 0);
+    }).sort((a, b) => b.score - a.score);
+  }
+
   // src/rop/planner.ts
   var STDCALL_ARG_COUNT = {
     VirtualProtect: 4,
@@ -6977,6 +7022,16 @@ var osed_bundle = (() => {
     }
     return void 0;
   }
+  function semanticModelGap(gadget) {
+    const semantic = gadget.semanticSummary;
+    if (!(semantic == null ? void 0 : semantic.summary) || !semantic.instructionSemantics) return void 0;
+    const reasons = [];
+    if (semantic.summary.flowEffects.values.unknown) reasons.push("unknown control-flow target");
+    if (semantic.summary.stackDelta.values.unknown) reasons.push("unknown stack delta");
+    if (semantic.instructionSemantics.some((entry) => !entry.supported)) reasons.push("unsupported instruction");
+    if (reasons.length === 0) return void 0;
+    return `semantic engine cannot fully model this gadget (${reasons.join(", ")}); hand-trace register effects below may be optimistic \u2014 confirm in WinDbg`;
+  }
   function cloneRegs(regs) {
     return __spreadValues({}, regs);
   }
@@ -7103,13 +7158,15 @@ var osed_bundle = (() => {
         trace: [],
         finalRegisters: {},
         registerClobbers: [],
-        assumptions: []
+        assumptions: [],
+        semanticGaps: []
       };
     }
     const regs = {};
     for (const r of X86_REGS) regs[r] = "?";
     const trace = [];
     const assumptions = [];
+    const semanticGaps = [];
     const registerWrites = /* @__PURE__ */ new Map();
     let i = 0;
     while (i < steps.length) {
@@ -7149,6 +7206,11 @@ var osed_bundle = (() => {
           continue;
         }
         const { consumed, sideEffects, popTargets } = simulateGadget(gadget, regs, steps, i);
+        const gap = semanticModelGap(gadget);
+        if (gap) {
+          const scoped = `step ${i} (${dword}): ${gap}`;
+          semanticGaps.push(scoped);
+        }
         for (const { reg, stepIndex } of popTargets) {
           const writes2 = (_a = registerWrites.get(reg)) != null ? _a : [];
           writes2.push(stepIndex);
@@ -7170,7 +7232,7 @@ var osed_bundle = (() => {
           kind: "gadget",
           registersAfter: cloneRegs(regs),
           sideEffects,
-          notes: []
+          notes: gap ? [gap] : []
         });
         for (let p = 0; p < consumed; p++) {
           const opIdx = i + 1 + p;
@@ -7238,12 +7300,16 @@ var osed_bundle = (() => {
     if (steps.some((s) => s.kind === "gadget" && s.address !== void 0 && !lookupGadgetByAddress(corpus, s.address))) {
       assumptions.push("Some gadget addresses not found in corpus \u2014 trace may be incomplete");
     }
+    if (semanticGaps.length > 0) {
+      assumptions.push(`${semanticGaps.length} gadget(s) not fully modeled by the semantic engine \u2014 hand-trace may be optimistic (see semanticGaps)`);
+    }
     return {
       available: true,
       trace,
       finalRegisters: cloneRegs(regs),
       registerClobbers: clobbers,
-      assumptions
+      assumptions,
+      semanticGaps
     };
   }
   function verifyChain(input) {
@@ -11387,10 +11453,10 @@ var osed_bundle = (() => {
         value = true ? "1.0.4" : globalThis[key2];
         break;
       case "__OSED_BUILD_TIME__":
-        value = true ? "2026-12-09T02:47:12.441Z" : globalThis[key2];
+        value = true ? "2026-12-25T19:32:09.994Z" : globalThis[key2];
         break;
       case "__OSED_GIT_COMMIT__":
-        value = true ? "0dfa41d98682" : globalThis[key2];
+        value = true ? "05e1f623af9c" : globalThis[key2];
         break;
     }
     return typeof value === "string" && value.length > 0 ? value : fallback;
@@ -17916,6 +17982,7 @@ var osed_bundle = (() => {
   var corpusModules = [];
   var ropEmitter = new RankedSemanticEmitter();
   var cachedExploitState;
+  var cachedEipOffset;
   var proofSessionStore = new ProofSessionStore();
   var lastGeneratedProofInput;
   var NO_ROP_CORPUS_MESSAGE = "No active ROP corpus. Run rop.scan(...) or rop.scan_live(...), or validate an imported corpus with rop.corpus.validate().";
@@ -18228,7 +18295,11 @@ var osed_bundle = (() => {
       const result3 = registry.execute(commandName, normalizeInvocation(commandName, args));
       lastResult = result3;
       if (commandName === "triage" && result3.success && result3.findings.length > 0) {
-        cachedExploitState = buildExploitStateFromTriage(result3.findings[0]);
+        const triageFindings = result3.findings[0];
+        cachedExploitState = buildExploitStateFromTriage(triageFindings);
+        const triageControl = triageFindings.control;
+        const triageOffset = triageControl == null ? void 0 : triageControl.offset;
+        cachedEipOffset = typeof triageOffset === "number" ? triageOffset : void 0;
       }
       if (!result3.success) {
         for (const error2 of result3.errors) {
@@ -20245,7 +20316,7 @@ var osed_bundle = (() => {
       WinExec: "WinExec"
     };
     const executeRopGenerate = (...args) => {
-      var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m;
+      var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l;
       if (args.length === 1 && args[0] === "help") {
         return helperHelp("rop.generate");
       }
@@ -20291,44 +20362,14 @@ var osed_bundle = (() => {
       if (isAutoApi) {
         section("API Auto-Selection");
         info("Evaluating DEP bypass candidates...");
-        const candidates2 = [];
-        for (const apiName of DEP_BYPASS_APIS) {
+        const candidates2 = rankApiCandidates(DEP_BYPASS_APIS, (apiName) => {
           const slot = discoverIatSlot(apiName);
-          const argCount = (_b = { VirtualProtect: 4, VirtualAlloc: 4, WriteProcessMemory: 5, VirtualProtectEx: 5, VirtualAllocEx: 5, WinExec: 2 }[apiName]) != null ? _b : 0;
-          const slotClean = slot !== void 0 ? isDwordBadcharFree(slot, badchars) : false;
-          let score = 0;
-          const reasons = [];
-          if (slot !== void 0) {
-            score += 50;
-            reasons.push("IAT slot found");
-            if (slotClean) {
-              score += 20;
-              reasons.push("slot address badchar-free");
-            } else {
-              score -= 10;
-              reasons.push("slot address contains badchar(s)");
-            }
-          } else {
-            reasons.push("IAT slot NOT found");
-          }
-          score += Math.max(0, 10 - argCount * 2);
-          if (argCount <= 4) reasons.push(`${argCount} args (compact frame)`);
-          else reasons.push(`${argCount} args`);
-          if (apiName === "VirtualAlloc") {
-            score += 5;
-            reasons.push("preferred default");
-          }
-          if (apiName.endsWith("Ex")) {
-            score -= 5;
-            reasons.push("Ex variant (less common)");
-          }
-          candidates2.push({ api: apiName, iatSlot: slot, slotClean, argCount, reason: reasons.join("; "), score });
-        }
-        candidates2.sort((a, b) => b.score - a.score);
+          return { slot, slotClean: slot !== void 0 ? isDwordBadcharFree(slot, badchars) : false };
+        });
         for (const c of candidates2) {
           const status = c.iatSlot !== void 0 ? `${hex32(c.iatSlot)}${c.slotClean ? "" : " [BADCHAR]"}` : "not found";
           const marker = c === candidates2[0] ? " \u2190 SELECTED" : "";
-          info(`  ${c.api.padEnd(20)} IAT: ${status.padEnd(24)} Score: ${String(c.score).padStart(3)}  (${c.reason})${marker}`);
+          info(`  ${c.api.padEnd(20)} IAT: ${status.padEnd(24)} Score: ${String(c.score).padStart(3)}  (${c.reasons.join("; ")})${marker}`);
         }
         const best = candidates2[0];
         if (best.iatSlot === void 0) {
@@ -20337,17 +20378,17 @@ var osed_bundle = (() => {
         strategyName = best.api;
         info(`Selected: ${strategyName} (score ${best.score})`);
       } else {
-        strategyName = normalizeExploitStrategy(String((_c = options.api) != null ? _c : "VirtualAlloc"));
+        strategyName = normalizeExploitStrategy(String((_b = options.api) != null ? _b : "VirtualAlloc"));
         if (!strategyName || strategyName === "Stack Pivot" || strategyName === "LoadLibraryA" || strategyName === "GetProcAddress") {
           const rows2 = [{
-            Error: "rop.generate supports VirtualProtect, VirtualAlloc, WriteProcessMemory, WinExec, Ex variants, or 'auto'. Got: " + String((_d = options.api) != null ? _d : "(none)")
+            Error: "rop.generate supports VirtualProtect, VirtualAlloc, WriteProcessMemory, WinExec, Ex variants, or 'auto'. Got: " + String((_c = options.api) != null ? _c : "(none)")
           }];
           renderRows("Exploit Builder", rows2);
           return toDxResult("Exploit Builder", rows2);
         }
       }
-      const shellcodeHex = String((_e = options.shellcode) != null ? _e : "");
-      const entrySkew = Number((_f = options.entrySkew) != null ? _f : 0);
+      const shellcodeHex = String((_d = options.shellcode) != null ? _d : "");
+      const entrySkew = Number((_e = options.entrySkew) != null ? _e : 0);
       const pythonLines = [];
       const allWarnings = [];
       const allErrors = [];
@@ -20370,6 +20411,7 @@ var osed_bundle = (() => {
         bufAddr = typeof options.buf === "number" ? `0x${(options.buf >>> 0).toString(16).padStart(8, "0")}` : String(options.buf).trim();
         info(`Buffer: ${bufAddr} (user-supplied)`);
       } else {
+        let bufDiscoveryError;
         try {
           const cavesResult = registry.execute("code_caves", {
             module: options.module,
@@ -20381,22 +20423,24 @@ var osed_bundle = (() => {
               (c) => c.writable === true
             );
             if (cave) {
-              const caveAddr = String((_g = cave.address) != null ? _g : "");
+              const caveAddr = String((_f = cave.address) != null ? _f : "");
               const addrMatch = /0x([0-9a-fA-F]+)/i.exec(caveAddr);
               if (addrMatch) {
                 bufAddr = `0x${addrMatch[1]}`;
-                const caveSize = (_h = cave.size) != null ? _h : "?";
-                info(`Buffer: ${bufAddr} (code cave, ${caveSize} bytes, module: ${(_i = cave.module) != null ? _i : "?"})`);
+                const caveSize = (_g = cave.size) != null ? _g : "?";
+                info(`Buffer: ${bufAddr} (code cave, ${caveSize} bytes, module: ${(_h = cave.module) != null ? _h : "?"})`);
               }
             } else {
               allWarnings.push("Code caves found but none confirmed writable. Pass buf address, or verify with !vprot.");
               warn("Code caves found but none writable \u2014 use buf parameter or verify with !vprot");
             }
           }
-        } catch (e) {
+        } catch (err) {
+          bufDiscoveryError = err instanceof Error ? err.message : String(err);
         }
         if (!bufAddr) {
-          allWarnings.push("Could not auto-discover writable buffer. Pass buf address, or run: dx @$osed().code_caves(module)");
+          const reason = bufDiscoveryError ? ` (code_caves error: ${bufDiscoveryError})` : "";
+          allWarnings.push(`Could not auto-discover writable buffer${reason}. Pass buf address, or run: dx @$osed().code_caves(module)`);
           warn("Writable buffer not found \u2014 use buf parameter or run code_caves()");
           bufAddr = "BUF";
         }
@@ -20501,6 +20545,8 @@ var osed_bundle = (() => {
       pythonLines.push(`total_length = 5000             # TODO: set buffer size`);
       if (options.offset !== void 0) {
         pythonLines.push(`offset = ${Number(options.offset)}                  # EIP offset from triage/pattern_offset`);
+      } else if (cachedEipOffset !== void 0) {
+        pythonLines.push(`offset = ${cachedEipOffset}                  # EIP offset auto-captured from last triage() pattern match \u2014 verify`);
       } else {
         pythonLines.push(`offset = 0                     # TODO: set EIP offset from triage/pattern_offset`);
       }
@@ -20509,7 +20555,7 @@ var osed_bundle = (() => {
         pythonLines.push("# ---- ROP Chain ----");
         pythonLines.push('rop = b""');
         for (const step of chainPlan.steps) {
-          const word = step.kind === "gadget" ? hex32(step.address) : (_j = step.placeholder) != null ? _j : hex32(step.value);
+          const word = step.kind === "gadget" ? hex32(step.address) : (_i = step.placeholder) != null ? _i : hex32(step.value);
           pythonLines.push(`rop += pack("<I", ${word})  # ${step.comment}`);
         }
         pythonLines.push("");
@@ -20554,7 +20600,7 @@ var osed_bundle = (() => {
       pythonLines.push("# The EIP overwrite: first gadget of the ROP chain");
       if ((chainPlan == null ? void 0 : chainPlan.success) && chainPlan.steps.length > 0) {
         const eipStep = chainPlan.steps[0];
-        const eipWord = eipStep.kind === "gadget" ? hex32(eipStep.address) : (_k = eipStep.placeholder) != null ? _k : hex32(eipStep.value);
+        const eipWord = eipStep.kind === "gadget" ? hex32(eipStep.address) : (_j = eipStep.placeholder) != null ? _j : hex32(eipStep.value);
         pythonLines.push(`eip = pack("<I", ${eipWord})  # ${eipStep.comment}`);
         pythonLines.push("# rop[4:] is the rest of the chain (eip already consumed the first dword)");
         pythonLines.push("chain_body = rop[4:]");
@@ -20592,7 +20638,7 @@ var osed_bundle = (() => {
       setResult({
         command: "rop.generate",
         args: __spreadProps(__spreadValues({}, options), { resolvedApi: strategyName }),
-        success: ((_l = chainPlan == null ? void 0 : chainPlan.success) != null ? _l : false) && allErrors.length === 0,
+        success: ((_k = chainPlan == null ? void 0 : chainPlan.success) != null ? _k : false) && allErrors.length === 0,
         findings: [{ python: pythonLines, chain: chainPlan, encode: encodeResult }],
         warnings: allWarnings,
         errors: allErrors
@@ -20600,7 +20646,7 @@ var osed_bundle = (() => {
       if ((chainPlan == null ? void 0 : chainPlan.success) && chainPlan.steps.length > 0) {
         lastGeneratedProofInput = { chain: chainPlan.steps, corpus: currentRopCorpus, api: strategyName };
       }
-      emitNextSteps("rop.generate", (_m = chainPlan == null ? void 0 : chainPlan.success) != null ? _m : false);
+      emitNextSteps("rop.generate", (_l = chainPlan == null ? void 0 : chainPlan.success) != null ? _l : false);
       return toDxResult("Exploit Builder", rows);
     };
     const executeRopProve = (...args) => {
@@ -20751,13 +20797,19 @@ var osed_bundle = (() => {
             warn(`  ${c}`);
           }
         }
+        if (report.runtime.semanticGaps.length > 0) {
+          section("Semantic Model Gaps");
+          for (const gapNote of report.runtime.semanticGaps) {
+            warn(`  ${gapNote}`);
+          }
+        }
         for (const a of report.runtime.assumptions) {
           info(`  Assumption: ${a}`);
         }
       }
       const hasNotChecked = ((_f = report.static.frameCheck) == null ? void 0 : _f.status) === "not_checked";
       const staticStatus = !report.static.valid ? "FAIL" : hasNotChecked ? "INCOMPLETE" : "PASS";
-      const runtimeStatus = report.runtime.available ? report.runtime.registerClobbers.length > 0 ? "WARN" : "OK" : "N/A";
+      const runtimeStatus = report.runtime.available ? report.runtime.registerClobbers.length > 0 || report.runtime.semanticGaps.length > 0 ? "WARN" : "OK" : "N/A";
       const rows = [{
         Source: sourceLabel,
         DWORDs: String(report.static.dwordCount),
