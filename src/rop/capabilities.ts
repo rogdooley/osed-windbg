@@ -1,4 +1,5 @@
 import { SemanticSequence } from "../semantics/types";
+import { type Arch, canonicalRegisters, registerOperand } from "../semantics/registers";
 import { AnalysisReason, CapabilityKind, RopCapability, RopGadget, RopIndex, RopCategory, RopQuery } from "./types";
 import { queryRopGadgets, summarizeCapabilities } from "./query";
 
@@ -89,10 +90,16 @@ export function deriveCapabilities(semantic: SemanticSequence, categories: RopCa
       capabilities.push(capability);
     }
   };
+  // The architecture's stack pointer is the canonical transform key present in
+  // the summary; use it (and an arch-aware register test) so x64 gadgets are
+  // classified the same way x86 ones are. x86 behavior is unchanged.
+  const arch: Arch = "rsp" in semantic.summary.registerTransforms ? "x64" : "x86";
+  const sp = arch === "x64" ? "rsp" : "esp";
+  const isReg = (t: string) => (arch === "x64" ? registerOperand(t, "x64") !== undefined : /^[a-z]{3}$/.test(t));
   for (const step of semantic.instructionSemantics) {
     const text = step.instruction.normalizedText;
     const operands = step.instruction.operands.map((operand) => operand.trim().toLowerCase());
-    if (step.instruction.mnemonic === "pop" && step.instruction.operands.length === 1 && operands[0] !== "esp") {
+    if (step.instruction.mnemonic === "pop" && step.instruction.operands.length === 1 && operands[0] !== sp) {
       add({ kind: "LOAD_REGISTER", register: operands[0], evidence: [text] });
       add({ kind: "LOAD_CONSTANT", register: operands[0], evidence: [text] });
       add({ kind: "STACK_READ", register: operands[0], evidence: [text] });
@@ -116,10 +123,10 @@ export function deriveCapabilities(semantic: SemanticSequence, categories: RopCa
     }
     if (step.instruction.mnemonic === "mov" && step.instruction.operands.length === 2) {
       const [left, right] = operands;
-      if (/^[a-z]{3}$/.test(left) && /^[a-z]{3}$/.test(right) && left !== right) {
+      if (isReg(left) && isReg(right) && left !== right) {
         add({ kind: "MOVE_REGISTER", register: left, targetRegister: right, evidence: [text] });
         add({ kind: "REGISTER_TRANSFER", register: left, targetRegister: right, evidence: [text] });
-        if (left === "esp" || right === "esp") {
+        if (left === sp || right === sp) {
           add({ kind: "STACK_COPY", register: left, targetRegister: right, evidence: [text] });
         }
       }
@@ -150,7 +157,7 @@ export function deriveCapabilities(semantic: SemanticSequence, categories: RopCa
         add({ kind: "STORE_MEMORY", register, evidence: [text] });
         continue;
       }
-      if (left === "esp" || right === "esp") {
+      if (left === sp || right === sp) {
         add({ kind: "STACK_PIVOT", evidence: [text] });
       }
       add({ kind: "EXCHANGE_REGISTER", register: left, targetRegister: right, evidence: [text] });
@@ -177,7 +184,7 @@ export function deriveCapabilities(semantic: SemanticSequence, categories: RopCa
     const binary = binaryKind[step.instruction.mnemonic as keyof typeof binaryKind];
     if (binary && operands.length === 2) {
       add({ kind: binary, register: operands[0], targetRegister: operands[1], evidence: [text] });
-      if (operands[0] === "esp") {
+      if (operands[0] === sp) {
         add({ kind: "STACK_ADJUST", evidence: [text] });
       }
     }
@@ -200,10 +207,11 @@ export function deriveCapabilities(semantic: SemanticSequence, categories: RopCa
   // A balanced `push esp ... pop reg` preserves a copy of the entry ESP in a
   // general register.  The semantic composer proves the value flow; require
   // that proof rather than recognizing an unsafe textual pattern here.
-  for (const register of ["eax", "ecx", "edx", "ebx", "ebp", "esi", "edi"]) {
+  for (const register of canonicalRegisters(arch)) {
+    if (register === sp) continue;
     const transform = semantic.summary.registerTransforms[register as keyof typeof semantic.summary.registerTransforms];
-    if (transform?.kind === "affine" && transform.base === "esp" && transform.offset.kind === "constant" && transform.offset.value === 0) {
-      add({ kind: "STACK_POINTER_CAPTURE", register, targetRegister: "esp", evidence: ["balanced push esp / pop register"] });
+    if (transform?.kind === "affine" && transform.base === sp && transform.offset.kind === "constant" && transform.offset.value === 0) {
+      add({ kind: "STACK_POINTER_CAPTURE", register, targetRegister: sp, evidence: ["balanced push esp / pop register"] });
     }
   }
 

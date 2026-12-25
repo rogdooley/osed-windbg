@@ -37,6 +37,7 @@ export type ApiResolutionMode = "direct" | "iat";
 
 export type ChainShape =
   | "SYNTHETIC_STDCALL_FRAME"
+  | "FASTCALL_REGISTER_FRAME"
   | "STACK_PIVOT_FRAME"
   | "RET_DISPATCH"
   | "PUSHAD_DISPATCH"

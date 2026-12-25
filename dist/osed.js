@@ -3403,7 +3403,138 @@ var osed_bundle = (() => {
     return text.split(";").map((part) => part.trim()).filter((part) => part.length > 0).map((part) => normalizeInstructionText(part)).join(" | ");
   }
 
+  // src/semantics/registers.ts
+  var X86_REGISTERS = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
+  var X64_REGISTERS = [
+    "rax",
+    "rcx",
+    "rdx",
+    "rbx",
+    "rsp",
+    "rbp",
+    "rsi",
+    "rdi",
+    "r8",
+    "r9",
+    "r10",
+    "r11",
+    "r12",
+    "r13",
+    "r14",
+    "r15"
+  ];
+  function canonicalRegisters(arch) {
+    return arch === "x64" ? X64_REGISTERS : X86_REGISTERS;
+  }
+  function archForPointerSize(pointerSize) {
+    return pointerSize === 8 ? "x64" : "x86";
+  }
+  var X86_FULL = {
+    eax: "eax",
+    ecx: "ecx",
+    edx: "edx",
+    ebx: "ebx",
+    esp: "esp",
+    ebp: "ebp",
+    esi: "esi",
+    edi: "edi"
+  };
+  var X64_FULL = {
+    rax: "rax",
+    eax: "rax",
+    rcx: "rcx",
+    ecx: "rcx",
+    rdx: "rdx",
+    edx: "rdx",
+    rbx: "rbx",
+    ebx: "rbx",
+    rsp: "rsp",
+    esp: "rsp",
+    rbp: "rbp",
+    ebp: "rbp",
+    rsi: "rsi",
+    esi: "rsi",
+    rdi: "rdi",
+    edi: "rdi",
+    r8: "r8",
+    r8d: "r8",
+    r9: "r9",
+    r9d: "r9",
+    r10: "r10",
+    r10d: "r10",
+    r11: "r11",
+    r11d: "r11",
+    r12: "r12",
+    r12d: "r12",
+    r13: "r13",
+    r13d: "r13",
+    r14: "r14",
+    r14d: "r14",
+    r15: "r15",
+    r15d: "r15"
+  };
+  function registerOperand(token, arch) {
+    const t = token.trim().toLowerCase();
+    return (arch === "x64" ? X64_FULL : X86_FULL)[t];
+  }
+  var X86_BYTE_PARENTS = {
+    al: "eax",
+    ah: "eax",
+    cl: "ecx",
+    ch: "ecx",
+    dl: "edx",
+    dh: "edx",
+    bl: "ebx",
+    bh: "ebx"
+  };
+  var X64_BYTE_PARENTS = {
+    al: "rax",
+    ah: "rax",
+    cl: "rcx",
+    ch: "rcx",
+    dl: "rdx",
+    dh: "rdx",
+    bl: "rbx",
+    bh: "rbx",
+    spl: "rsp",
+    bpl: "rbp",
+    sil: "rsi",
+    dil: "rdi",
+    r8b: "r8",
+    r9b: "r9",
+    r10b: "r10",
+    r11b: "r11",
+    r12b: "r12",
+    r13b: "r13",
+    r14b: "r14",
+    r15b: "r15"
+  };
+  function byteRegisterParent(token, arch) {
+    const t = token.trim().toLowerCase();
+    return (arch === "x64" ? X64_BYTE_PARENTS : X86_BYTE_PARENTS)[t];
+  }
+  function registersInMemoryExpression(text, arch) {
+    var _a;
+    const inner = (_a = text.toLowerCase().match(/\[([^\]]+)\]/)) == null ? void 0 : _a[1];
+    if (!inner) return [];
+    const result3 = [];
+    for (const token of inner.split(/[^a-z0-9]+/)) {
+      const reg = registerOperand(token, arch);
+      if (reg && !result3.includes(reg)) result3.push(reg);
+    }
+    return result3;
+  }
+
   // src/rop/classifier.ts
+  function archOf(semantic) {
+    return "rsp" in semantic.summary.registerTransforms ? "x64" : "x86";
+  }
+  function stackPointerOf(arch) {
+    return arch === "x64" ? "rsp" : "esp";
+  }
+  function isRegisterToken(token, arch) {
+    return arch === "x64" ? registerOperand(token, "x64") !== void 0 : /^[a-z]{3}$/.test(token);
+  }
   function hasExactFlow(semantic, kind) {
     return semantic.summary.flowEffects.values.exact.has(kind);
   }
@@ -3417,32 +3548,32 @@ var osed_bundle = (() => {
     }
     return zeroed;
   }
-  function pivotsStack(semantic) {
-    const esp = semantic.summary.registerTransforms.esp;
-    return esp.kind === "affine" && esp.base !== "esp" && esp.base !== "none";
+  function pivotsStack(semantic, sp) {
+    const esp = semantic.summary.registerTransforms[sp];
+    return (esp == null ? void 0 : esp.kind) === "affine" && esp.base !== sp && esp.base !== "none";
   }
-  function isLoadRegister(step) {
+  function isLoadRegister(step, sp, arch) {
     if (!step.supported) {
       return void 0;
     }
     if (step.instruction.mnemonic === "pop" && step.instruction.operands.length === 1) {
       const register2 = step.instruction.operands[0].trim().toLowerCase();
-      return register2 === "esp" ? void 0 : register2;
+      return register2 === sp ? void 0 : register2;
     }
     if (step.instruction.mnemonic === "mov" && step.instruction.operands.length === 2) {
       const left = step.instruction.operands[0].trim().toLowerCase();
       const right = step.instruction.operands[1].trim().toLowerCase();
-      if (/^[a-z]{3}$/.test(left) && /^[a-z]{3}$/.test(right) && left !== right && left !== "esp") {
+      if (isRegisterToken(left, arch) && isRegisterToken(right, arch) && left !== right && left !== sp) {
         return left;
       }
     }
     return void 0;
   }
-  function adjustsStackExplicitly(step) {
+  function adjustsStackExplicitly(step, sp) {
     var _a;
     const ins = step.instruction;
     const destination = (_a = ins.operands[0]) == null ? void 0 : _a.trim().toLowerCase();
-    if ((ins.mnemonic === "add" || ins.mnemonic === "sub") && destination === "esp") {
+    if ((ins.mnemonic === "add" || ins.mnemonic === "sub") && destination === sp) {
       return true;
     }
     return ins.mnemonic === "ret" && ins.operands.length >= 1;
@@ -3458,6 +3589,8 @@ var osed_bundle = (() => {
     const categories = /* @__PURE__ */ new Set();
     const reasons = [];
     const evidence = buildEvidenceFromSemantic(semantic);
+    const arch = archOf(semantic);
+    const sp = stackPointerOf(arch);
     if (hasExactFlow(semantic, "RETURN")) {
       addCategory(categories, reasons, "RETURN", "return-flow", "gadget returns control to the stack", evidence);
     }
@@ -3469,13 +3602,13 @@ var osed_bundle = (() => {
     }
     for (const step of semantic.instructionSemantics) {
       const text = canonicalizeInstruction(step.instruction);
-      const loadRegister = isLoadRegister(step);
+      const loadRegister = isLoadRegister(step, sp, arch);
       if (loadRegister) {
         if (semantic.instructionSemantics.length === 1 || semantic.instructionSemantics.every((item) => item.supported)) {
           addCategory(categories, reasons, "LOAD_REGISTER", "load-register", `loads ${loadRegister}`, [text]);
         }
       }
-      if (adjustsStackExplicitly(step)) {
+      if (adjustsStackExplicitly(step, sp)) {
         addCategory(categories, reasons, "STACK_ADJUST", "stack-adjust", "adjusts the stack pointer by a fixed amount", [text]);
       }
       if (ARITHMETIC_MNEMONICS.has(step.instruction.mnemonic)) {
@@ -3488,7 +3621,7 @@ var osed_bundle = (() => {
         addCategory(categories, reasons, "FLOW_TRANSFER", "explicit-flow", "explicit control-flow transfer", [text]);
       }
     }
-    if (pivotsStack(semantic)) {
+    if (pivotsStack(semantic, sp)) {
       addCategory(categories, reasons, "STACK_PIVOT", "stack-pivot", "esp becomes based on another register", evidence);
     }
     if (semantic.instructionSemantics.some((step) => step.instruction.mnemonic === "mov" && step.instruction.operands.length === 2 && step.instruction.operands[0].includes("[") && !step.instruction.operands[1].includes("["))) {
@@ -3528,7 +3661,8 @@ var osed_bundle = (() => {
     const memoryWrites = semantic.summary.memoryWrites.values.exact.size + semantic.summary.memoryWrites.values.conservative.size;
     const memoryReads = semantic.summary.memoryReads.values.exact.size + semantic.summary.memoryReads.values.conservative.size;
     const flowTransfers = semantic.summary.flowEffects.values.exact.size;
-    const stackWrites = semantic.summary.writes.values.exact.has("esp") || semantic.summary.writes.values.conservative.has("esp");
+    const sp = "rsp" in semantic.summary.registerTransforms ? "rsp" : "esp";
+    const stackWrites = semantic.summary.writes.values.exact.has(sp) || semantic.summary.writes.values.conservative.has(sp);
     const exactFields = [
       semantic.summary.reads.confidence,
       semantic.summary.writes.confidence,
@@ -3919,10 +4053,13 @@ var osed_bundle = (() => {
         capabilities.push(capability2);
       }
     };
+    const arch = "rsp" in semantic.summary.registerTransforms ? "x64" : "x86";
+    const sp = arch === "x64" ? "rsp" : "esp";
+    const isReg = (t) => arch === "x64" ? registerOperand(t, "x64") !== void 0 : /^[a-z]{3}$/.test(t);
     for (const step of semantic.instructionSemantics) {
       const text = step.instruction.normalizedText;
       const operands = step.instruction.operands.map((operand) => operand.trim().toLowerCase());
-      if (step.instruction.mnemonic === "pop" && step.instruction.operands.length === 1 && operands[0] !== "esp") {
+      if (step.instruction.mnemonic === "pop" && step.instruction.operands.length === 1 && operands[0] !== sp) {
         add({ kind: "LOAD_REGISTER", register: operands[0], evidence: [text] });
         add({ kind: "LOAD_CONSTANT", register: operands[0], evidence: [text] });
         add({ kind: "STACK_READ", register: operands[0], evidence: [text] });
@@ -3946,10 +4083,10 @@ var osed_bundle = (() => {
       }
       if (step.instruction.mnemonic === "mov" && step.instruction.operands.length === 2) {
         const [left, right] = operands;
-        if (/^[a-z]{3}$/.test(left) && /^[a-z]{3}$/.test(right) && left !== right) {
+        if (isReg(left) && isReg(right) && left !== right) {
           add({ kind: "MOVE_REGISTER", register: left, targetRegister: right, evidence: [text] });
           add({ kind: "REGISTER_TRANSFER", register: left, targetRegister: right, evidence: [text] });
-          if (left === "esp" || right === "esp") {
+          if (left === sp || right === sp) {
             add({ kind: "STACK_COPY", register: left, targetRegister: right, evidence: [text] });
           }
         }
@@ -3977,7 +4114,7 @@ var osed_bundle = (() => {
           add({ kind: "STORE_MEMORY", register: register2, evidence: [text] });
           continue;
         }
-        if (left === "esp" || right === "esp") {
+        if (left === sp || right === sp) {
           add({ kind: "STACK_PIVOT", evidence: [text] });
         }
         add({ kind: "EXCHANGE_REGISTER", register: left, targetRegister: right, evidence: [text] });
@@ -4004,7 +4141,7 @@ var osed_bundle = (() => {
       const binary = binaryKind[step.instruction.mnemonic];
       if (binary && operands.length === 2) {
         add({ kind: binary, register: operands[0], targetRegister: operands[1], evidence: [text] });
-        if (operands[0] === "esp") {
+        if (operands[0] === sp) {
           add({ kind: "STACK_ADJUST", evidence: [text] });
         }
       }
@@ -4023,10 +4160,11 @@ var osed_bundle = (() => {
         }
       }
     }
-    for (const register2 of ["eax", "ecx", "edx", "ebx", "ebp", "esi", "edi"]) {
+    for (const register2 of canonicalRegisters(arch)) {
+      if (register2 === sp) continue;
       const transform = semantic.summary.registerTransforms[register2];
-      if ((transform == null ? void 0 : transform.kind) === "affine" && transform.base === "esp" && transform.offset.kind === "constant" && transform.offset.value === 0) {
-        add({ kind: "STACK_POINTER_CAPTURE", register: register2, targetRegister: "esp", evidence: ["balanced push esp / pop register"] });
+      if ((transform == null ? void 0 : transform.kind) === "affine" && transform.base === sp && transform.offset.kind === "constant" && transform.offset.value === 0) {
+        add({ kind: "STACK_POINTER_CAPTURE", register: register2, targetRegister: sp, evidence: ["balanced push esp / pop register"] });
       }
     }
     if (categories.includes("STACK_PIVOT")) {
@@ -4620,7 +4758,7 @@ var osed_bundle = (() => {
     bp: "ebp",
     sp: "esp"
   };
-  var X86_REGISTERS = /* @__PURE__ */ new Set([
+  var X86_REGISTERS2 = /* @__PURE__ */ new Set([
     "eax",
     "ebx",
     "ecx",
@@ -4665,7 +4803,7 @@ var osed_bundle = (() => {
   function normalizeRegister(operand) {
     var _a;
     const reg = operand == null ? void 0 : operand.trim().toLowerCase();
-    if (!reg || !X86_REGISTERS.has(reg)) return void 0;
+    if (!reg || !X86_REGISTERS2.has(reg)) return void 0;
     return (_a = SUBREGISTER_PARENT[reg]) != null ? _a : reg;
   }
   function parseImmediate(operand) {
@@ -5119,7 +5257,7 @@ var osed_bundle = (() => {
     bp: "ebp",
     sp: "esp"
   };
-  var X86_REGISTERS2 = /* @__PURE__ */ new Set([
+  var X86_REGISTERS3 = /* @__PURE__ */ new Set([
     "eax",
     "ebx",
     "ecx",
@@ -5137,7 +5275,7 @@ var osed_bundle = (() => {
   }
   function normalizeRegister2(operand) {
     const reg = operand == null ? void 0 : operand.trim().toLowerCase();
-    if (!reg || !X86_REGISTERS2.has(reg)) return void 0;
+    if (!reg || !X86_REGISTERS3.has(reg)) return void 0;
     return parent(reg);
   }
   function parseImmediate2(operand) {
@@ -6266,6 +6404,11 @@ var osed_bundle = (() => {
     const v = typeof value === "bigint" ? value : BigInt(value >>> 0);
     return `0x${v.toString(16).toUpperCase().padStart(8, "0")}`;
   }
+  function hexWidth(value, pointerSize) {
+    if (pointerSize === 4) return hex322(value);
+    const v = typeof value === "bigint" ? BigInt.asUintN(64, value) : BigInt.asUintN(64, BigInt(Math.trunc(value)));
+    return `0x${v.toString(16).toUpperCase().padStart(16, "0")}`;
+  }
   function uniqueBytes3(values) {
     const seen = /* @__PURE__ */ new Set();
     for (const v of values != null ? values : []) {
@@ -6286,6 +6429,18 @@ var osed_bundle = (() => {
   }
   function byteList2(bytes) {
     return bytes.map((b) => `0x${b.toString(16).toUpperCase().padStart(2, "0")}`).join(", ");
+  }
+  function badcharHitsWidth(value, badchars, pointerSize) {
+    if (badchars.length === 0) return [];
+    const bad = new Set(badchars);
+    const v = typeof value === "bigint" ? BigInt.asUintN(64, value) : BigInt.asUintN(64, BigInt(Math.trunc(value)));
+    const mask = BigInt(255);
+    const hits = [];
+    for (let i = 0; i < pointerSize; i++) {
+      const byte = Number(v >> BigInt(8 * i) & mask);
+      if (bad.has(byte) && !hits.includes(byte)) hits.push(byte);
+    }
+    return hits;
   }
   function gadgetSequence(gadget) {
     return gadget.instructions.map((i) => i.normalizedText).join(" ; ");
@@ -6749,14 +6904,14 @@ var osed_bundle = (() => {
       warnings
     };
   }
-  function blocked(plan, entryPath, blockers) {
+  function blocked(plan, entryPath, blockers, shape = "SYNTHETIC_STDCALL_FRAME") {
     return {
       status: "blocked",
       layoutProduced: false,
       constraintCompatible: false,
       planId: plan.id,
       strategy: plan.strategy,
-      shape: "SYNTHETIC_STDCALL_FRAME",
+      shape,
       entryPath,
       slots: [],
       totalBytes: 0,
@@ -6766,8 +6921,152 @@ var osed_bundle = (() => {
       warnings: []
     };
   }
+  var FASTCALL_ARG_REGISTERS = ["rcx", "rdx", "r8", "r9"];
+  var SHADOW_SPACE_BYTES = 32;
+  function apiFastcallArgs(strategy) {
+    const defs = apiFrameSlots(strategy);
+    const api = defs.find((d) => d.role === "api-address");
+    const args = defs.filter((d) => d.role !== "api-address" && d.role !== "return-address");
+    return { api, args };
+  }
+  function selectRegisterLoader(index, register2) {
+    const candidate = index.loadRegister(register2).filter((g) => firstKnownAddress(g) !== void 0).sort((a, b) => b.score - a.score)[0];
+    if (!candidate) return void 0;
+    return { gadget: candidate, address: firstKnownAddress(candidate) };
+  }
+  function validateForFastcallFrame(state, plan) {
+    const blockers = [];
+    const warnings = [];
+    if (!state.control.instructionPointerControlled) {
+      blockers.push({ kind: "blocker", source: "control", message: "RIP is not controlled." });
+    }
+    if (state.control.mechanism !== "saved-ret") {
+      blockers.push({ kind: "blocker", source: "control", message: `Control mechanism "${state.control.mechanism}" is not saved-ret; FASTCALL_FRAME requires ret-based control transfer.` });
+    }
+    if (!state.stack.writable) {
+      blockers.push({ kind: "blocker", source: "stack", message: "Stack region after RSP is not writable." });
+    }
+    if (plan.apiResolution === "iat" && state.constraints.apiResolution === "direct") {
+      blockers.push({ kind: "blocker", source: "resolution", message: "Plan requires IAT resolution but exploit state constrains to direct resolution." });
+    }
+    if (plan.apiResolution === "direct" && state.constraints.apiResolution === "iat") {
+      blockers.push({ kind: "blocker", source: "resolution", message: "Plan requires direct resolution but exploit state constrains to IAT resolution." });
+    }
+    return {
+      viable: blockers.length === 0,
+      entryPath: blockers.length === 0 ? "FASTCALL_FRAME" : void 0,
+      blockers,
+      warnings
+    };
+  }
+  function synthesizeFastcallFrame(index, plan, state, badchars) {
+    const { api, args } = apiFastcallArgs(plan.strategy);
+    const violations = [];
+    const warnings = [];
+    const blockers = [];
+    const placeholders = /* @__PURE__ */ new Set();
+    const slots = [];
+    let offset = 0;
+    const pushSlot = (role, step) => {
+      slots.push({ offset, size: 8, role, step });
+      offset += 8;
+    };
+    const regArgs = args.slice(0, 4);
+    const stackArgs = args.slice(4);
+    regArgs.forEach((arg, i) => {
+      const reg = FASTCALL_ARG_REGISTERS[i];
+      const loader = selectRegisterLoader(index, reg);
+      if (loader) {
+        const addrHits = badcharHitsWidth(loader.address, badchars, 8);
+        if (addrHits.length > 0) {
+          violations.push({ kind: "violation", source: `setup-${reg}`, message: `${reg} loader ${hexWidth(loader.address, 8)} ('${gadgetSequence(loader.gadget)}') contains badchar byte(s) ${byteList2(addrHits)}.` });
+        }
+        pushSlot(`setup-pop-${reg}`, { kind: "gadget", address: loader.address, comment: `${reg} = ${arg.comment}  (via '${gadgetSequence(loader.gadget)}')` });
+      } else {
+        blockers.push({ kind: "blocker", source: `setup-${reg}`, message: `No corpus gadget loads ${reg} (need e.g. 'pop ${reg} ; ret') for ${arg.comment}.` });
+        const ph = `POP_${reg.toUpperCase()}_RET`;
+        placeholders.add(ph);
+        pushSlot(`setup-pop-${reg}`, { kind: "gadget", placeholder: ph, comment: `${reg} loader (supply 'pop ${reg} ; ret')` });
+      }
+      if (arg.value !== void 0) {
+        const hits = badcharHitsWidth(arg.value, badchars, 8);
+        if (hits.length > 0) {
+          violations.push({ kind: "violation", source: arg.role, message: `${arg.comment}: ${hexWidth(arg.value, 8)} contains badchar byte(s) ${byteList2(hits)} (x64 value is 8 bytes; construct it if nulls are forbidden).` });
+        }
+        pushSlot(`${arg.role}-in-${reg}`, { kind: "value", value: arg.value >>> 0, comment: `${reg} = ${arg.comment}` });
+      } else {
+        placeholders.add(arg.placeholder);
+        warnings.push({ kind: "warning", source: arg.role, message: `${arg.placeholder}: placeholder for ${reg}; check against badchars across all 8 bytes after resolution.` });
+        pushSlot(`${arg.role}-in-${reg}`, { kind: "value", placeholder: arg.placeholder, comment: `${reg} = ${arg.comment}` });
+      }
+    });
+    placeholders.add(api.placeholder);
+    warnings.push({ kind: "warning", source: "api-address", message: `${api.placeholder}: API address reached by ret (call target); check against badchars after resolution.` });
+    pushSlot("api-address", { kind: "value", placeholder: api.placeholder, comment: `${api.comment} (reached by ret)` });
+    placeholders.add("RETURN_ADDR");
+    warnings.push({ kind: "warning", source: "return-address", message: "RETURN_ADDR: where the API returns (e.g. jmp/ret to shellcode); check against badchars after resolution." });
+    pushSlot("return-address", { kind: "value", placeholder: "RETURN_ADDR", comment: "return address consumed by the API's ret (post-call control)" });
+    for (let i = 0; i < SHADOW_SPACE_BYTES / 8; i++) {
+      pushSlot("shadow-space", { kind: "value", value: 0, comment: `shadow space ${i + 1}/4 (home space for the callee)` });
+    }
+    stackArgs.forEach((arg, i) => {
+      if (arg.value !== void 0) {
+        const hits = badcharHitsWidth(arg.value, badchars, 8);
+        if (hits.length > 0) {
+          violations.push({ kind: "violation", source: arg.role, message: `${arg.comment}: ${hexWidth(arg.value, 8)} contains badchar byte(s) ${byteList2(hits)}.` });
+        }
+        pushSlot(arg.role, { kind: "value", value: arg.value >>> 0, comment: `stack arg ${i + 5}: ${arg.comment}` });
+      } else {
+        placeholders.add(arg.placeholder);
+        warnings.push({ kind: "warning", source: arg.role, message: `${arg.placeholder}: stack argument ${i + 5}; check against badchars after resolution.` });
+        pushSlot(arg.role, { kind: "value", placeholder: arg.placeholder, comment: `stack arg ${i + 5}: ${arg.comment}` });
+      }
+    });
+    const totalBytes = slots.length * 8;
+    const alignment = state.stack.alignment;
+    if (alignment !== void 0 && alignment % 16 !== 0) {
+      warnings.push({ kind: "warning", source: "alignment", message: `Stack alignment is ${alignment}-byte; the x64 fastcall ABI needs 16-byte alignment at the call. Insert an alignment gadget (e.g. 'add rsp, 8 ; ret' or a bare 'ret') if the call lands misaligned.` });
+    } else {
+      warnings.push({ kind: "warning", source: "alignment", message: "Chain assumes RSP is 16-byte aligned when the API is entered; verify and insert an alignment 'ret' / 'add rsp, 8 ; ret' if not." });
+    }
+    const controlledAfter = state.stack.controlledAfterEsp;
+    if (controlledAfter < totalBytes) {
+      blockers.push({ kind: "blocker", source: "stack", message: `Only ${controlledAfter} bytes controlled after RSP; ${totalBytes} needed for the ${plan.strategy} fastcall frame (register-setup gadgets + API + return + shadow space).` });
+    }
+    const lengthCheck = checkPayloadLength(totalBytes, state);
+    if (lengthCheck) blockers.push(lengthCheck);
+    if (blockers.length > 0) {
+      return blocked(plan, "FASTCALL_FRAME", blockers, "FASTCALL_REGISTER_FRAME");
+    }
+    const hasViolations = violations.length > 0;
+    return {
+      status: hasViolations ? "complete-with-violations" : "complete",
+      layoutProduced: true,
+      constraintCompatible: !hasViolations,
+      planId: plan.id,
+      strategy: plan.strategy,
+      shape: "FASTCALL_REGISTER_FRAME",
+      entryPath: "FASTCALL_FRAME",
+      slots,
+      totalBytes,
+      placeholders: [...placeholders],
+      blockers: [],
+      violations,
+      warnings
+    };
+  }
   function synthesize(index, plan, state) {
+    var _a;
     const badchars = uniqueBytes3(state.constraints.badchars);
+    if (((_a = state.pointerSize) != null ? _a : 4) === 8) {
+      const fastcallVal = validateForFastcallFrame(state, plan);
+      if (fastcallVal.viable) {
+        const result3 = synthesizeFastcallFrame(index, plan, state, badchars);
+        result3.warnings.push(...fastcallVal.warnings);
+        return result3;
+      }
+      return blocked(plan, "FASTCALL_FRAME", fastcallVal.blockers.map((b) => __spreadProps(__spreadValues({}, b), { source: `FASTCALL_FRAME/${b.source}` })), "FASTCALL_REGISTER_FRAME");
+    }
     const retToFrameVal = validateForRetToFrame(state, plan, index);
     const directApiVal = validateForDirectApi(state, plan);
     const pivotVal = validateForPivotToFrame(state, plan, index);
@@ -6830,10 +7129,11 @@ var osed_bundle = (() => {
       Compatible: result3.constraintCompatible ? "yes" : "no"
     });
     for (const slot of result3.slots) {
+      const ps = slot.size === 8 ? 8 : 4;
       rows.push({
         Offset: slot.offset < 0 ? `${slot.offset}` : `+${slot.offset}`,
         Role: slot.role,
-        Word: slot.step.kind === "gadget" ? hex322(slot.step.address) : (_a = slot.step.placeholder) != null ? _a : hex322(slot.step.value),
+        Word: slot.step.kind === "gadget" ? hexWidth(slot.step.address, ps) : (_a = slot.step.placeholder) != null ? _a : hexWidth(slot.step.value, ps),
         Comment: slot.step.comment
       });
     }
@@ -7342,128 +7642,6 @@ var osed_bundle = (() => {
 
   // src/rop/proof/types.ts
   var PROOF_RECORD_SCHEMA_VERSION = "v1";
-
-  // src/semantics/registers.ts
-  var X86_REGISTERS3 = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
-  var X64_REGISTERS = [
-    "rax",
-    "rcx",
-    "rdx",
-    "rbx",
-    "rsp",
-    "rbp",
-    "rsi",
-    "rdi",
-    "r8",
-    "r9",
-    "r10",
-    "r11",
-    "r12",
-    "r13",
-    "r14",
-    "r15"
-  ];
-  function canonicalRegisters(arch) {
-    return arch === "x64" ? X64_REGISTERS : X86_REGISTERS3;
-  }
-  function archForPointerSize(pointerSize) {
-    return pointerSize === 8 ? "x64" : "x86";
-  }
-  var X86_FULL = {
-    eax: "eax",
-    ecx: "ecx",
-    edx: "edx",
-    ebx: "ebx",
-    esp: "esp",
-    ebp: "ebp",
-    esi: "esi",
-    edi: "edi"
-  };
-  var X64_FULL = {
-    rax: "rax",
-    eax: "rax",
-    rcx: "rcx",
-    ecx: "rcx",
-    rdx: "rdx",
-    edx: "rdx",
-    rbx: "rbx",
-    ebx: "rbx",
-    rsp: "rsp",
-    esp: "rsp",
-    rbp: "rbp",
-    ebp: "rbp",
-    rsi: "rsi",
-    esi: "rsi",
-    rdi: "rdi",
-    edi: "rdi",
-    r8: "r8",
-    r8d: "r8",
-    r9: "r9",
-    r9d: "r9",
-    r10: "r10",
-    r10d: "r10",
-    r11: "r11",
-    r11d: "r11",
-    r12: "r12",
-    r12d: "r12",
-    r13: "r13",
-    r13d: "r13",
-    r14: "r14",
-    r14d: "r14",
-    r15: "r15",
-    r15d: "r15"
-  };
-  function registerOperand(token, arch) {
-    const t = token.trim().toLowerCase();
-    return (arch === "x64" ? X64_FULL : X86_FULL)[t];
-  }
-  var X86_BYTE_PARENTS = {
-    al: "eax",
-    ah: "eax",
-    cl: "ecx",
-    ch: "ecx",
-    dl: "edx",
-    dh: "edx",
-    bl: "ebx",
-    bh: "ebx"
-  };
-  var X64_BYTE_PARENTS = {
-    al: "rax",
-    ah: "rax",
-    cl: "rcx",
-    ch: "rcx",
-    dl: "rdx",
-    dh: "rdx",
-    bl: "rbx",
-    bh: "rbx",
-    spl: "rsp",
-    bpl: "rbp",
-    sil: "rsi",
-    dil: "rdi",
-    r8b: "r8",
-    r9b: "r9",
-    r10b: "r10",
-    r11b: "r11",
-    r12b: "r12",
-    r13b: "r13",
-    r14b: "r14",
-    r15b: "r15"
-  };
-  function byteRegisterParent(token, arch) {
-    const t = token.trim().toLowerCase();
-    return (arch === "x64" ? X64_BYTE_PARENTS : X86_BYTE_PARENTS)[t];
-  }
-  function registersInMemoryExpression(text, arch) {
-    var _a;
-    const inner = (_a = text.toLowerCase().match(/\[([^\]]+)\]/)) == null ? void 0 : _a[1];
-    if (!inner) return [];
-    const result3 = [];
-    for (const token of inner.split(/[^a-z0-9]+/)) {
-      const reg = registerOperand(token, arch);
-      if (reg && !result3.includes(reg)) result3.push(reg);
-    }
-    return result3;
-  }
 
   // src/semantics/types.ts
   var SEMANTIC_SCHEMA_VERSION = "v1";
@@ -11594,10 +11772,10 @@ var osed_bundle = (() => {
         value = true ? "1.0.4" : globalThis[key2];
         break;
       case "__OSED_BUILD_TIME__":
-        value = true ? "2026-12-25T21:21:18.295Z" : globalThis[key2];
+        value = true ? "2026-12-25T21:41:17.804Z" : globalThis[key2];
         break;
       case "__OSED_GIT_COMMIT__":
-        value = true ? "42e107a455d8" : globalThis[key2];
+        value = true ? "43a1b88f0217" : globalThis[key2];
         break;
     }
     return typeof value === "string" && value.length > 0 ? value : fallback;

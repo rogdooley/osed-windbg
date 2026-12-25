@@ -22,7 +22,10 @@ export function scoreSemanticSequence(
   const memoryWrites = semantic.summary.memoryWrites.values.exact.size + semantic.summary.memoryWrites.values.conservative.size;
   const memoryReads = semantic.summary.memoryReads.values.exact.size + semantic.summary.memoryReads.values.conservative.size;
   const flowTransfers = semantic.summary.flowEffects.values.exact.size;
-  const stackWrites = semantic.summary.writes.values.exact.has("esp") || semantic.summary.writes.values.conservative.has("esp");
+  // The architecture's stack pointer (esp on x86, rsp on x64) is the canonical
+  // transform key, so its presence identifies which name writes are keyed by.
+  const sp = "rsp" in semantic.summary.registerTransforms ? "rsp" : "esp";
+  const stackWrites = semantic.summary.writes.values.exact.has(sp) || semantic.summary.writes.values.conservative.has(sp);
 
   const exactFields = [
     semantic.summary.reads.confidence,

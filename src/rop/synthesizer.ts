@@ -43,6 +43,11 @@ export interface SehState {
 }
 
 export interface ExploitState {
+  // Target pointer width. 8 selects the x64 Microsoft fastcall synthesis path
+  // (RCX/RDX/R8/R9 + shadow space + 16-byte alignment); 4 (the default) keeps
+  // the x86 stdcall paths.
+  pointerSize?: 4 | 8;
+
   control: {
     mechanism: ControlMechanism;
     instructionPointerControlled: boolean;
@@ -101,6 +106,7 @@ export type SynthesisEntryPath =
   | "DIRECT_API"
   | "RET_TO_FRAME"
   | "PIVOT_TO_FRAME"
+  | "FASTCALL_FRAME"
   | "SEH_DISPATCH";
 
 export type SynthesisStatus =
@@ -147,6 +153,13 @@ function hex32(value: bigint | number): string {
   return `0x${v.toString(16).toUpperCase().padStart(8, "0")}`;
 }
 
+// Width-aware hex for display: 8 hex digits for 32-bit, 16 for 64-bit.
+function hexWidth(value: bigint | number, pointerSize: 4 | 8): string {
+  if (pointerSize === 4) return hex32(value);
+  const v = typeof value === "bigint" ? BigInt.asUintN(64, value) : BigInt.asUintN(64, BigInt(Math.trunc(value)));
+  return `0x${v.toString(16).toUpperCase().padStart(16, "0")}`;
+}
+
 function uniqueBytes(values: number[] | undefined): number[] {
   const seen = new Set<number>();
   for (const v of values ?? []) {
@@ -169,6 +182,22 @@ function badcharHits(value: number, badchars: number[]): number[] {
 
 function byteList(bytes: number[]): string {
   return bytes.map((b) => `0x${b.toString(16).toUpperCase().padStart(2, "0")}`).join(", ");
+}
+
+// Badchar check across the full pointer width. On x64 a small value such as
+// 0x40 still occupies 8 bytes (00 00 00 00 00 00 00 40), so a null badchar —
+// the common case — taints it just as it would a 32-bit value of 0x40.
+function badcharHitsWidth(value: number | bigint, badchars: number[], pointerSize: 4 | 8): number[] {
+  if (badchars.length === 0) return [];
+  const bad = new Set(badchars);
+  const v = typeof value === "bigint" ? BigInt.asUintN(64, value) : BigInt.asUintN(64, BigInt(Math.trunc(value)));
+  const mask = BigInt(0xff);
+  const hits: number[] = [];
+  for (let i = 0; i < pointerSize; i++) {
+    const byte = Number((v >> BigInt(8 * i)) & mask);
+    if (bad.has(byte) && !hits.includes(byte)) hits.push(byte);
+  }
+  return hits;
 }
 
 
@@ -771,14 +800,14 @@ function synthesizePivotToFrame(
   };
 }
 
-function blocked(plan: RopStrategyPlan, entryPath: SynthesisEntryPath, blockers: Diagnostic[]): SynthesisResult {
+function blocked(plan: RopStrategyPlan, entryPath: SynthesisEntryPath, blockers: Diagnostic[], shape: StrategyPlan["shape"] = "SYNTHETIC_STDCALL_FRAME"): SynthesisResult {
   return {
     status: "blocked",
     layoutProduced: false,
     constraintCompatible: false,
     planId: plan.id,
     strategy: plan.strategy,
-    shape: "SYNTHETIC_STDCALL_FRAME",
+    shape,
     entryPath,
     slots: [],
     totalBytes: 0,
@@ -789,12 +818,204 @@ function blocked(plan: RopStrategyPlan, entryPath: SynthesisEntryPath, blockers:
   };
 }
 
+// ---- x64 fastcall synthesis -------------------------------------------------
+
+// Microsoft x64 ABI: the first four integer/pointer arguments go in these
+// registers, in order; any further arguments spill onto the stack above the
+// 32-byte shadow (home) space.
+const FASTCALL_ARG_REGISTERS = ["rcx", "rdx", "r8", "r9"];
+const SHADOW_SPACE_BYTES = 32;
+
+// Split the stdcall frame definition into the API address and the ordered
+// argument definitions (dropping the x86-only on-stack return-address slot).
+function apiFastcallArgs(strategy: ExploitStrategy): { api: FrameSlotDef; args: FrameSlotDef[] } {
+  const defs = apiFrameSlots(strategy);
+  const api = defs.find((d) => d.role === "api-address")!;
+  const args = defs.filter((d) => d.role !== "api-address" && d.role !== "return-address");
+  return { api, args };
+}
+
+// Pick the best corpus gadget that loads `register` (a `pop reg ; ret` or
+// equivalent) with a known address. Returns undefined when the corpus has none.
+function selectRegisterLoader(index: CapabilityIndex, register: string): { gadget: RopGadget; address: bigint } | undefined {
+  const candidate = index.loadRegister(register)
+    .filter((g) => firstKnownAddress(g) !== undefined)
+    .sort((a, b) => b.score - a.score)[0];
+  if (!candidate) return undefined;
+  return { gadget: candidate, address: firstKnownAddress(candidate)! };
+}
+
+function validateForFastcallFrame(state: ExploitState, plan: RopStrategyPlan): StateValidation {
+  const blockers: Diagnostic[] = [];
+  const warnings: Diagnostic[] = [];
+
+  if (!state.control.instructionPointerControlled) {
+    blockers.push({ kind: "blocker", source: "control", message: "RIP is not controlled." });
+  }
+  if (state.control.mechanism !== "saved-ret") {
+    blockers.push({ kind: "blocker", source: "control", message: `Control mechanism "${state.control.mechanism}" is not saved-ret; FASTCALL_FRAME requires ret-based control transfer.` });
+  }
+  if (!state.stack.writable) {
+    blockers.push({ kind: "blocker", source: "stack", message: "Stack region after RSP is not writable." });
+  }
+  if (plan.apiResolution === "iat" && state.constraints.apiResolution === "direct") {
+    blockers.push({ kind: "blocker", source: "resolution", message: "Plan requires IAT resolution but exploit state constrains to direct resolution." });
+  }
+  if (plan.apiResolution === "direct" && state.constraints.apiResolution === "iat") {
+    blockers.push({ kind: "blocker", source: "resolution", message: "Plan requires direct resolution but exploit state constrains to IAT resolution." });
+  }
+
+  return {
+    viable: blockers.length === 0,
+    entryPath: blockers.length === 0 ? "FASTCALL_FRAME" : undefined,
+    blockers,
+    warnings,
+  };
+}
+
+// Build an x64 Microsoft-fastcall ROP frame: load the first four arguments into
+// RCX/RDX/R8/R9 via register-setup gadgets, reach the API through a ret, then
+// reserve the post-call return slot and 32-byte shadow space. Arguments beyond
+// four spill onto the stack above the shadow space.
+function synthesizeFastcallFrame(
+  index: CapabilityIndex,
+  plan: RopStrategyPlan,
+  state: ExploitState,
+  badchars: number[],
+): SynthesisResult {
+  const { api, args } = apiFastcallArgs(plan.strategy);
+  const violations: Diagnostic[] = [];
+  const warnings: Diagnostic[] = [];
+  const blockers: Diagnostic[] = [];
+  const placeholders = new Set<string>();
+  const slots: SynthesisSlot[] = [];
+  let offset = 0;
+
+  const pushSlot = (role: string, step: ChainStep) => {
+    slots.push({ offset, size: 8, role, step });
+    offset += 8;
+  };
+
+  const regArgs = args.slice(0, 4);
+  const stackArgs = args.slice(4);
+
+  // Register-setup gadgets + the value each pop consumes.
+  regArgs.forEach((arg, i) => {
+    const reg = FASTCALL_ARG_REGISTERS[i];
+    const loader = selectRegisterLoader(index, reg);
+    if (loader) {
+      const addrHits = badcharHitsWidth(loader.address, badchars, 8);
+      if (addrHits.length > 0) {
+        violations.push({ kind: "violation", source: `setup-${reg}`, message: `${reg} loader ${hexWidth(loader.address, 8)} ('${gadgetSequence(loader.gadget)}') contains badchar byte(s) ${byteList(addrHits)}.` });
+      }
+      pushSlot(`setup-pop-${reg}`, { kind: "gadget", address: loader.address, comment: `${reg} = ${arg.comment}  (via '${gadgetSequence(loader.gadget)}')` });
+    } else {
+      blockers.push({ kind: "blocker", source: `setup-${reg}`, message: `No corpus gadget loads ${reg} (need e.g. 'pop ${reg} ; ret') for ${arg.comment}.` });
+      const ph = `POP_${reg.toUpperCase()}_RET`;
+      placeholders.add(ph);
+      pushSlot(`setup-pop-${reg}`, { kind: "gadget", placeholder: ph, comment: `${reg} loader (supply 'pop ${reg} ; ret')` });
+    }
+
+    // The value the pop consumes.
+    if (arg.value !== undefined) {
+      const hits = badcharHitsWidth(arg.value, badchars, 8);
+      if (hits.length > 0) {
+        violations.push({ kind: "violation", source: arg.role, message: `${arg.comment}: ${hexWidth(arg.value, 8)} contains badchar byte(s) ${byteList(hits)} (x64 value is 8 bytes; construct it if nulls are forbidden).` });
+      }
+      pushSlot(`${arg.role}-in-${reg}`, { kind: "value", value: arg.value >>> 0, comment: `${reg} = ${arg.comment}` });
+    } else {
+      placeholders.add(arg.placeholder!);
+      warnings.push({ kind: "warning", source: arg.role, message: `${arg.placeholder}: placeholder for ${reg}; check against badchars across all 8 bytes after resolution.` });
+      pushSlot(`${arg.role}-in-${reg}`, { kind: "value", placeholder: arg.placeholder, comment: `${reg} = ${arg.comment}` });
+    }
+  });
+
+  // The API address is reached by the final register-setup gadget's ret.
+  placeholders.add(api.placeholder!);
+  warnings.push({ kind: "warning", source: "api-address", message: `${api.placeholder}: API address reached by ret (call target); check against badchars after resolution.` });
+  pushSlot("api-address", { kind: "value", placeholder: api.placeholder, comment: `${api.comment} (reached by ret)` });
+
+  // On entry the API sees this as its return address.
+  placeholders.add("RETURN_ADDR");
+  warnings.push({ kind: "warning", source: "return-address", message: "RETURN_ADDR: where the API returns (e.g. jmp/ret to shellcode); check against badchars after resolution." });
+  pushSlot("return-address", { kind: "value", placeholder: "RETURN_ADDR", comment: "return address consumed by the API's ret (post-call control)" });
+
+  // 32-byte shadow (home) space the callee may use.
+  for (let i = 0; i < SHADOW_SPACE_BYTES / 8; i++) {
+    pushSlot("shadow-space", { kind: "value", value: 0, comment: `shadow space ${i + 1}/4 (home space for the callee)` });
+  }
+
+  // Arguments five and beyond spill onto the stack above the shadow space.
+  stackArgs.forEach((arg, i) => {
+    if (arg.value !== undefined) {
+      const hits = badcharHitsWidth(arg.value, badchars, 8);
+      if (hits.length > 0) {
+        violations.push({ kind: "violation", source: arg.role, message: `${arg.comment}: ${hexWidth(arg.value, 8)} contains badchar byte(s) ${byteList(hits)}.` });
+      }
+      pushSlot(arg.role, { kind: "value", value: arg.value >>> 0, comment: `stack arg ${i + 5}: ${arg.comment}` });
+    } else {
+      placeholders.add(arg.placeholder!);
+      warnings.push({ kind: "warning", source: arg.role, message: `${arg.placeholder}: stack argument ${i + 5}; check against badchars after resolution.` });
+      pushSlot(arg.role, { kind: "value", placeholder: arg.placeholder, comment: `stack arg ${i + 5}: ${arg.comment}` });
+    }
+  });
+
+  const totalBytes = slots.length * 8;
+
+  // Alignment: the x64 ABI needs the stack 16-byte aligned at the call.
+  const alignment = state.stack.alignment;
+  if (alignment !== undefined && alignment % 16 !== 0) {
+    warnings.push({ kind: "warning", source: "alignment", message: `Stack alignment is ${alignment}-byte; the x64 fastcall ABI needs 16-byte alignment at the call. Insert an alignment gadget (e.g. 'add rsp, 8 ; ret' or a bare 'ret') if the call lands misaligned.` });
+  } else {
+    warnings.push({ kind: "warning", source: "alignment", message: "Chain assumes RSP is 16-byte aligned when the API is entered; verify and insert an alignment 'ret' / 'add rsp, 8 ; ret' if not." });
+  }
+
+  const controlledAfter = state.stack.controlledAfterEsp;
+  if (controlledAfter < totalBytes) {
+    blockers.push({ kind: "blocker", source: "stack", message: `Only ${controlledAfter} bytes controlled after RSP; ${totalBytes} needed for the ${plan.strategy} fastcall frame (register-setup gadgets + API + return + shadow space).` });
+  }
+
+  const lengthCheck = checkPayloadLength(totalBytes, state);
+  if (lengthCheck) blockers.push(lengthCheck);
+
+  if (blockers.length > 0) {
+    return blocked(plan, "FASTCALL_FRAME", blockers, "FASTCALL_REGISTER_FRAME");
+  }
+
+  const hasViolations = violations.length > 0;
+  return {
+    status: hasViolations ? "complete-with-violations" : "complete",
+    layoutProduced: true,
+    constraintCompatible: !hasViolations,
+    planId: plan.id,
+    strategy: plan.strategy,
+    shape: "FASTCALL_REGISTER_FRAME",
+    entryPath: "FASTCALL_FRAME",
+    slots,
+    totalBytes,
+    placeholders: [...placeholders],
+    blockers: [],
+    violations,
+    warnings,
+  };
+}
+
 export function synthesize(
   index: CapabilityIndex,
   plan: RopStrategyPlan,
   state: ExploitState,
 ): SynthesisResult {
   const badchars = uniqueBytes(state.constraints.badchars);
+
+  if ((state.pointerSize ?? 4) === 8) {
+    const fastcallVal = validateForFastcallFrame(state, plan);
+    if (fastcallVal.viable) {
+      const result = synthesizeFastcallFrame(index, plan, state, badchars);
+      result.warnings.push(...fastcallVal.warnings);
+      return result;
+    }
+    return blocked(plan, "FASTCALL_FRAME", fastcallVal.blockers.map((b) => ({ ...b, source: `FASTCALL_FRAME/${b.source}` })), "FASTCALL_REGISTER_FRAME");
+  }
 
   const retToFrameVal = validateForRetToFrame(state, plan, index);
   const directApiVal = validateForDirectApi(state, plan);
@@ -867,12 +1088,13 @@ export function synthesisRows(result: SynthesisResult): Array<Record<string, str
   });
 
   for (const slot of result.slots) {
+    const ps: 4 | 8 = slot.size === 8 ? 8 : 4;
     rows.push({
       Offset: slot.offset < 0 ? `${slot.offset}` : `+${slot.offset}`,
       Role: slot.role,
       Word: slot.step.kind === "gadget"
-        ? hex32(slot.step.address!)
-        : slot.step.placeholder ?? hex32(slot.step.value!),
+        ? hexWidth(slot.step.address!, ps)
+        : slot.step.placeholder ?? hexWidth(slot.step.value!, ps),
       Comment: slot.step.comment,
     });
   }
