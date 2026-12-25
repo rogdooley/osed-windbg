@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { sequencesFromLiveHits } from "../src/semantics/live-provider";
-import { buildCapabilityIndexFromSequences, fixRetImmPadding, formatChainPython, planRegisterSetup, planRegisterSetupPacking, planVirtualAlloc, planVirtualAllocFrame, planVirtualProtect, planVirtualProtectFrame, planWriteProcessMemory, planWriteProcessMemoryFrame } from "../src/rop";
+import { buildCapabilityIndexFromSequences, fixRetImmPadding, formatChainPython, hexWord, packFormat, planRegisterSetup, planRegisterSetupPacking, planVirtualAlloc, planVirtualAllocFrame, planVirtualProtect, planVirtualProtectFrame, planWriteProcessMemory, planWriteProcessMemoryFrame } from "../src/rop";
+import type { ChainStep } from "../src/rop/chain";
 
 // Chain construction over an index built from (synthetic) live gadget hits, so it
 // exercises the full live -> index -> plan path.
@@ -505,5 +506,46 @@ describe("PUSHAD chain with badchars constructs null-tainted values", () => {
     expect(literals).not.toContain(0x00000040);
     expect(plan.unsatisfied.some((u) => u.register === "ebx")).toBe(true);
     expect(plan.unsatisfied.some((u) => u.register === "edx")).toBe(true);
+  });
+});
+
+describe("arch-aware word emission (Phase 0)", () => {
+  test("packFormat selects struct code by pointer size", () => {
+    expect(packFormat(4)).toBe("<I");
+    expect(packFormat(8)).toBe("<Q");
+    expect(packFormat()).toBe("<I"); // default x86
+  });
+
+  test("hexWord pads to the pointer width and leaves x86 output unchanged", () => {
+    expect(hexWord(0xdeadbeef, 4)).toBe("0xDEADBEEF");
+    expect(hexWord(0xdeadbeef)).toBe("0xDEADBEEF"); // default x86
+    expect(hexWord(0xdeadbeef, 8)).toBe("0x00000000DEADBEEF");
+    expect(hexWord(BigInt("0x7ff612345678"), 8)).toBe("0x00007FF612345678");
+  });
+
+  test("formatChainPython emits <Q and 16-hex words for x64", () => {
+    const steps: ChainStep[] = [
+      { kind: "gadget", address: BigInt("0x140001000"), comment: "pop rax ; ret" },
+      { kind: "value", value: 0xdeadbeef, comment: "rax = 0xDEADBEEF" },
+    ];
+    expect(formatChainPython({ steps }, 8)).toEqual([
+      "from struct import pack",
+      'rop = b""',
+      'rop += pack("<Q", 0x0000000140001000)  # pop rax ; ret',
+      'rop += pack("<Q", 0x00000000DEADBEEF)  # rax = 0xDEADBEEF',
+    ]);
+  });
+
+  test("formatChainPython default stays byte-for-byte x86", () => {
+    const steps: ChainStep[] = [
+      { kind: "gadget", address: BigInt("0x00401000"), comment: "pop eax ; ret" },
+      { kind: "value", value: 0xdeadbeef, comment: "eax = 0xDEADBEEF" },
+    ];
+    expect(formatChainPython({ steps })).toEqual([
+      "from struct import pack",
+      'rop = b""',
+      'rop += pack("<I", 0x00401000)  # pop eax ; ret',
+      'rop += pack("<I", 0xDEADBEEF)  # eax = 0xDEADBEEF',
+    ]);
   });
 });

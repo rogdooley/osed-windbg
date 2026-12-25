@@ -55,7 +55,7 @@ import {
 } from "./commands/invocation";
 // Re-exported to preserve index.ts's public surface (tests import it here).
 export { normalizeInvocation };
-import { rankApiCandidates, buildBestApiResolution, buildCapabilityIndexFromRpPlusText, buildCapabilityIndexFromSequences, classifyPivotSource, dwordIsByteSafe, emissionRows, exportCorpus, filterCorpusByBadchars, firstKnownAddress, fixRetImmPadding, formatChainPython, formatExportPython, gadgetSequence, hex32, importCorpus, mergeCapabilityIndexes, normalizeExploitStrategy, planExploitStrategy, planRegisterSetup, planVirtualAlloc, planVirtualAllocFrame, planVirtualProtect, planVirtualProtectFrame, planWriteProcessMemory, planWriteProcessMemoryFrame, planRegisterSetupPacking, planWriteFrame, planSlotDispatch, retImmBytes, validateCorpus, type CorpusFingerprint, type ImportedCorpus, type FrameWord, type SlotDispatchPlan, RankedSemanticEmitter, solveValue, solveAllRecipes, gadgetEffects, strategyPlanRows, summarizeCapabilities, synthesize, synthesisRows, type ApiResolutionMode, type CapabilityIndex, type ChainTarget, type ControlMechanism, type EmissionResult, type ExploitState, type ExportableEmission, type ExportableSynthesis, type FlatFramePlan, type RegisterState, type RopQuery, type RopStrategyPlan, type SynthesisResult, type ValueRecipe, type VirtualAllocFrameParams, type VirtualAllocParams, type VirtualProtectFrameParams, type VirtualProtectParams, type WriteProcessMemoryFrameParams, type WriteProcessMemoryParams } from "./rop";
+import { rankApiCandidates, buildBestApiResolution, buildCapabilityIndexFromRpPlusText, buildCapabilityIndexFromSequences, classifyPivotSource, dwordIsByteSafe, emissionRows, exportCorpus, filterCorpusByBadchars, firstKnownAddress, fixRetImmPadding, formatChainPython, formatExportPython, gadgetSequence, hex32, hexWord, packFormat, importCorpus, mergeCapabilityIndexes, normalizeExploitStrategy, planExploitStrategy, planRegisterSetup, planVirtualAlloc, planVirtualAllocFrame, planVirtualProtect, planVirtualProtectFrame, planWriteProcessMemory, planWriteProcessMemoryFrame, planRegisterSetupPacking, planWriteFrame, planSlotDispatch, retImmBytes, validateCorpus, type CorpusFingerprint, type ImportedCorpus, type FrameWord, type SlotDispatchPlan, RankedSemanticEmitter, solveValue, solveAllRecipes, gadgetEffects, strategyPlanRows, summarizeCapabilities, synthesize, synthesisRows, type ApiResolutionMode, type CapabilityIndex, type ChainTarget, type ControlMechanism, type EmissionResult, type ExploitState, type ExportableEmission, type ExportableSynthesis, type FlatFramePlan, type RegisterState, type RopQuery, type RopStrategyPlan, type SynthesisResult, type ValueRecipe, type VirtualAllocFrameParams, type VirtualAllocParams, type VirtualProtectFrameParams, type VirtualProtectParams, type WriteProcessMemoryFrameParams, type WriteProcessMemoryParams } from "./rop";
 import { buildExploitFrame } from "./rop/exploit_frame";
 import { verifyChain, parseManualChain, type VerificationReport } from "./rop/chain_verifier";
 import { discoverLiveGadgets, type LiveDiscoveryOptions } from "./analysis/live_gadgets";
@@ -1561,7 +1561,7 @@ function bindApi(): OsedApi {
       }
     }
 
-    const pythonLines = formatExportPython(exportEmit, exportSynth);
+    const pythonLines = formatExportPython(exportEmit, exportSynth, getPointerSize());
     const title = `ROP Export ${planId}`;
 
     if (typeof filePath === "string" && filePath.length > 0) {
@@ -1819,7 +1819,7 @@ function bindApi(): OsedApi {
     options: Record<string, unknown>,
     plan: FlatFramePlan,
   ): DxResult => {
-    const python = formatChainPython(plan);
+    const python = formatChainPython(plan, getPointerSize());
     out.section(title);
     out.info(`Words: ${plan.steps.length} | Stack: ${plan.stackBytes} bytes`);
     if (plan.badchars.length > 0) {
@@ -1879,7 +1879,7 @@ function bindApi(): OsedApi {
     }
 
     const plan = planRegisterSetup(currentRopCorpus, targets);
-    const python = formatChainPython(plan);
+    const python = formatChainPython(plan, getPointerSize());
 
     out.section("ROP Chain (register setup)");
     out.info(`Satisfied: ${plan.satisfied.join(", ") || "(none)"} | Stack: ${plan.stackBytes} bytes`);
@@ -1948,7 +1948,7 @@ function bindApi(): OsedApi {
     if (collateral.length > 0) {
       out.warn(`Side effect: this recipe also changes ${collateral.join(", ")} (harmless unless you need ${collateral.length > 1 ? "them" : "it"} preserved). To keep a register live, pass it as the 4th arg, e.g. rop.construct("${register}", ..., "<badchars>", "${collateral[0]}").`);
     }
-    const python = formatChainPython({ steps: recipe.steps });
+    const python = formatChainPython({ steps: recipe.steps }, getPointerSize());
     for (const line of python) {
       out.print(line);
     }
@@ -1993,7 +1993,7 @@ function bindApi(): OsedApi {
     out.section(`Register Setup: ${Object.keys(targets).join(", ")}`);
     out.info(`Set ${plan.ordered.length}/${Object.keys(targets).length} register(s) | Stack: ${plan.stackBytes} bytes | Order: ${plan.ordered.join(" -> ") || "n/a"}`);
     if (plan.steps.length > 0) {
-      const python = formatChainPython({ steps: plan.steps });
+      const python = formatChainPython({ steps: plan.steps }, getPointerSize());
       for (const line of python) out.print(line);
     }
     if (!plan.success) {
@@ -2057,7 +2057,7 @@ function bindApi(): OsedApi {
     };
 
     const plan = planVirtualProtect(currentRopCorpus, params, planRegisterSetupPacking, buildStableAddressPredicate());
-    const python = formatChainPython(plan);
+    const python = formatChainPython(plan, getPointerSize());
     const sectionLabel = plan.hasPushad
       ? "ROP Chain — VirtualProtect (PUSHAD)"
       : "ROP Register Setup — VirtualProtect (PUSHAD missing)";
@@ -2129,7 +2129,7 @@ function bindApi(): OsedApi {
     };
 
     const plan = planWriteProcessMemory(currentRopCorpus, params, planRegisterSetupPacking, buildStableAddressPredicate());
-    const python = formatChainPython(plan);
+    const python = formatChainPython(plan, getPointerSize());
     const sectionLabel = plan.hasPushad
       ? "ROP Chain — WriteProcessMemory (PUSHAD)"
       : "ROP Register Setup — WriteProcessMemory (PUSHAD missing)";
@@ -2201,7 +2201,7 @@ function bindApi(): OsedApi {
     };
 
     const plan = planVirtualAlloc(currentRopCorpus, params, planRegisterSetupPacking, buildStableAddressPredicate());
-    const python = formatChainPython(plan);
+    const python = formatChainPython(plan, getPointerSize());
     const sectionLabel = plan.hasPushad
       ? "ROP Chain — VirtualAlloc (PUSHAD)"
       : "ROP Register Setup — VirtualAlloc (PUSHAD missing)";
@@ -2381,7 +2381,7 @@ function bindApi(): OsedApi {
         const shown = w.derefSlot !== undefined ? `*${hex32(w.derefSlot)}` : w.placeholder ?? hex32(w.value!);
         out.print(`  BUF+0x${(i * 4).toString(16).padStart(2, "0")} = ${shown}  (${i === 0 ? "API (ret dispatches here)" : i === 1 ? "post-call target — MUST be executable" : `arg${i - 1}`})`);
       });
-      const python = formatChainPython({ steps: plan.steps });
+      const python = formatChainPython({ steps: plan.steps }, getPointerSize());
       for (const line of python) out.print(line);
     }
     for (const u of plan.unsatisfied) out.warn(u);
@@ -2467,7 +2467,7 @@ function bindApi(): OsedApi {
         const role = i === 0 ? "API return target — MUST be executable" : `arg${i}`;
         out.print(`  BUF+0x${((i + 4) * 4).toString(16).padStart(2, "0")} = ${shown}  (${role})`);
       });
-      const python = formatChainPython({ steps: plan.steps });
+      const python = formatChainPython({ steps: plan.steps }, getPointerSize());
       for (const line of python) out.print(line);
     }
     for (const u of plan.unsatisfied) out.warn(u);
@@ -2634,7 +2634,7 @@ function bindApi(): OsedApi {
       out.info(`# Resolves ${selected.candidate.target.module}!${selected.candidate.target.symbol} into EAX; it does not construct or invoke the API call frame.`);
       out.info(`# Expected EAX: ${plan.expectedOutput !== undefined ? hex32(plan.expectedOutput) : "unknown"}`);
       if (plan.clobbers.length > 0) out.info(`# Clobbers: ${plan.clobbers.join(", ")}`);
-      for (const line of formatChainPython({ steps: plan.steps })) out.print(line);
+      for (const line of formatChainPython({ steps: plan.steps }, getPointerSize())) out.print(line);
     }
     renderRows("ROP API Resolution Builder", rows);
     setResult({
@@ -2943,14 +2943,16 @@ function bindApi(): OsedApi {
     }
     pythonLines.push("");
 
+    const genPtrSize = getPointerSize();
+    const genPackFmt = packFormat(genPtrSize);
     if (chainPlan?.success) {
       pythonLines.push("# ---- ROP Chain ----");
       pythonLines.push('rop = b""');
       for (const step of chainPlan.steps) {
         const word = step.kind === "gadget"
-          ? hex32(step.address!)
-          : step.placeholder ?? hex32(step.value!);
-        pythonLines.push(`rop += pack("<I", ${word})  # ${step.comment}`);
+          ? hexWord(step.address!, genPtrSize)
+          : step.placeholder ?? hexWord(step.value!, genPtrSize);
+        pythonLines.push(`rop += pack("${genPackFmt}", ${word})  # ${step.comment}`);
       }
       pythonLines.push("");
     } else {
@@ -2996,12 +2998,12 @@ function bindApi(): OsedApi {
     pythonLines.push("# The EIP overwrite: first gadget of the ROP chain");
     if (chainPlan?.success && chainPlan.steps.length > 0) {
       const eipStep = chainPlan.steps[0];
-      const eipWord = eipStep.kind === "gadget" ? hex32(eipStep.address!) : eipStep.placeholder ?? hex32(eipStep.value!);
-      pythonLines.push(`eip = pack("<I", ${eipWord})  # ${eipStep.comment}`);
-      pythonLines.push("# rop[4:] is the rest of the chain (eip already consumed the first dword)");
-      pythonLines.push("chain_body = rop[4:]");
+      const eipWord = eipStep.kind === "gadget" ? hexWord(eipStep.address!, genPtrSize) : eipStep.placeholder ?? hexWord(eipStep.value!, genPtrSize);
+      pythonLines.push(`eip = pack("${genPackFmt}", ${eipWord})  # ${eipStep.comment}`);
+      pythonLines.push(`# rop[${genPtrSize}:] is the rest of the chain (eip already consumed the first word)`);
+      pythonLines.push(`chain_body = rop[${genPtrSize}:]`);
     } else {
-      pythonLines.push('eip = pack("<I", 0x41414141)  # TODO: first gadget address');
+      pythonLines.push(`eip = pack("${genPackFmt}", 0x41414141)  # TODO: first gadget address`);
       pythonLines.push("chain_body = rop");
     }
     pythonLines.push("");
@@ -3491,7 +3493,7 @@ function bindApi(): OsedApi {
     if (!newAddrSafe) editWarnings.push("New gadget address contains badchar bytes!");
 
     // Re-emit Python
-    const pythonLines = formatChainPython(chainPlan);
+    const pythonLines = formatChainPython(chainPlan, getPointerSize());
 
     // Update lastResult findings with the edited chain
     const newFindings = { ...genFindings, chain: chainPlan, python: pythonLines };
