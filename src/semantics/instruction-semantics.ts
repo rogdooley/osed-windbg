@@ -214,8 +214,12 @@ function unknownExpr(): RegisterExpr {
   return { kind: "unknown" };
 }
 
-function memoryExpr(address: RegisterExpr): RegisterExpr {
-  return { kind: "memory", address, confidence: "EXACT" };
+function memoryExpr(address: RegisterExpr, width?: 4 | 8): RegisterExpr {
+  return { kind: "memory", address, confidence: "EXACT", ...(width === undefined ? {} : { width }) };
+}
+
+function isX64DwordRegister(operand: string): boolean {
+  return activeArch === "x64" && /^(?:e(?:ax|bx|cx|dx|si|di|bp|sp)|r(?:8|9|1[0-5])d)$/.test(operand.trim().toLowerCase());
 }
 
 function memoryAddressExpression(text: string): RegisterExpr | undefined {
@@ -439,7 +443,7 @@ const RULES: Rule[] = [
         reads: addressRegisters,
         writes: [left.register],
         memoryReads: [right.text],
-        registerEffects: { [left.register]: address ? memoryExpr(address) : unknownExpr() },
+        registerEffects: { [left.register]: address ? memoryExpr(address, isX64DwordRegister(instruction.operands[0]) ? 4 : undefined) : unknownExpr() },
         evidence: [`MOV ${left.register}, ${right.text}`],
       };
     },
@@ -888,6 +892,18 @@ function mergeOptionalField<T>(current: SemanticField<T>, next?: SemanticField<T
 }
 
 function fromRuleResult(instruction: Instruction, index: number, result: RuleResult, supported: boolean): InstructionSemantic {
+  const registerEffects = { ...result.registerEffects };
+  if (activeArch === "x64") {
+    for (const operand of instruction.operands) {
+      if (!isX64DwordRegister(operand)) continue;
+      const register = registerOperand(operand, activeArch);
+      if (!register || !result.writes?.includes(register)) continue;
+      const effect = registerEffects[register];
+      if (effect?.kind !== "constant" && !(effect?.kind === "memory" && effect.width === 4)) {
+        registerEffects[register] = unknownExpr();
+      }
+    }
+  }
   return {
     schemaVersion: SEMANTIC_SCHEMA_VERSION,
     instructionIndex: index,
@@ -899,7 +915,7 @@ function fromRuleResult(instruction: Instruction, index: number, result: RuleRes
     memoryReads: buildSemanticField<string>({ exact: result.memoryReads }, result.evidence),
     memoryWrites: buildSemanticField<string>({ exact: result.memoryWrites }, result.evidence),
     flowEffects: buildSemanticField<FlowEffectKind>({ exact: result.flowEffects }, result.evidence),
-    registerEffects: result.registerEffects ?? {},
+    registerEffects,
     registerEffectsUnknown: false,
     evidence: result.evidence ?? [],
     supported,
@@ -938,7 +954,8 @@ export function isExactLoadRegister(instruction: InstructionSemantic): Register 
   if (instruction.instruction.mnemonic === "mov" && instruction.instruction.operands.length === 2) {
     const left = parseOperand(instruction.instruction.operands[0]);
     const right = parseOperand(instruction.instruction.operands[1]);
-    if (isRegisterOperand(left) && isRegisterOperand(right) && instruction.supported) {
+    if (isRegisterOperand(left) && isRegisterOperand(right) && instruction.supported
+      && instruction.registerEffects[left.register]?.kind !== "unknown") {
       return left.register;
     }
   }

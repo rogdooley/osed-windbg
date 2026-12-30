@@ -125,6 +125,7 @@ function substituteExpr(expr: RegisterExpr, state: RegisterTransformMap, target?
       kind: "memory",
       address: substituteExpr(expr.address, state, target),
       confidence: expr.confidence,
+      ...(expr.width === undefined ? {} : { width: expr.width }),
     };
   }
 

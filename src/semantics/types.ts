@@ -47,7 +47,7 @@ export type RegisterOffset =
 export type RegisterExpr =
   | { kind: "affine"; base: "self" | Register | "none"; offset: RegisterOffset }
   | { kind: "constant"; value: number }
-  | { kind: "memory"; address: RegisterExpr; confidence: Confidence }
+  | { kind: "memory"; address: RegisterExpr; confidence: Confidence; width?: 4 | 8 }
   | { kind: "unknown" };
 
 export type RegisterEffectMap = Partial<Record<Register, RegisterExpr>>;

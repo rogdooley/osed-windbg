@@ -36,6 +36,7 @@ export interface ProofRegisterSnapshot {
   eip: bigint;
   esp: bigint;
   registers: Record<string, bigint>;
+  pointerSize?: 4 | 8;
   exceptionCode?: bigint;
 }
 
@@ -128,7 +129,7 @@ export type ProofValueExpression =
   | { kind: "constant"; value: bigint }
   | { kind: "register"; register: string; checkpoint: "before" | "after" }
   | { kind: "register-offset"; register: string; checkpoint: "before"; offset: number }
-  | { kind: "memory-dword"; address: ProofValueExpression }
+  | { kind: "memory-dword"; address: ProofValueExpression; width?: 4 | 8 }
   | { kind: "sum"; terms: ProofValueExpression[] }
   | { kind: "deferred"; reason: string }
   | { kind: "unknown"; reason: string };
@@ -177,6 +178,7 @@ export interface ProofPlan {
   steps: ChainStep[];
   checkpoints: ProofCheckpoint[];
   api?: string;
+  pointerSize?: 4 | 8;
   incompleteReasons: string[];
 }
 
@@ -184,6 +186,7 @@ export interface ProofPlanInput {
   chain: string | ChainStep[];
   corpus?: CapabilityIndex;
   api?: string;
+  pointerSize?: 4 | 8;
 }
 
 export interface ProofEvent {

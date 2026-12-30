@@ -23,10 +23,14 @@ function uint32le(bytes: Uint8Array, offset = 0): bigint {
     | (BigInt(bytes[offset + 3]) << BigInt(24));
 }
 
+function wordLe(bytes: Uint8Array): bigint {
+  return bytes.reduce((value, byte, index) => value | (BigInt(byte) << BigInt(index * 8)), BigInt(0));
+}
+
 function register(snapshot: ProofRegisterSnapshot, name: string): bigint | undefined {
   const normalized = name.toLowerCase();
-  if (normalized === "eip") return snapshot.eip;
-  if (normalized === "esp") return snapshot.esp;
+  if (normalized === "eip" || normalized === "rip") return snapshot.eip;
+  if (normalized === "esp" || normalized === "rsp") return snapshot.esp;
   return snapshot.registers[normalized];
 }
 
@@ -38,33 +42,37 @@ export function resolveDynamicDispatch(
   if (checkpoint.target.kind !== "memory-dword") {
     return { status: "UNVERIFIED", reason: "dispatch target is not a memory dereference" };
   }
+  const pointerSize = observation.registers.pointerSize;
+  if (pointerSize === undefined) return { status: "UNVERIFIED", reason: "proof target pointer size is unavailable" };
   const slot = resolveProofExpression(
     checkpoint.target.address,
     observation.registers,
     observation.registers,
     adapter,
+    pointerSize,
   );
   if (!slot.ok) return { status: "UNVERIFIED", reason: slot.reason };
-  const bytes = adapter.readMemory(slot.value, 4);
-  if (!bytes.ok || bytes.value.length !== 4) {
+  const targetWidth = checkpoint.target.width ?? pointerSize;
+  const bytes = adapter.readMemory(slot.value, targetWidth);
+  if (!bytes.ok || bytes.value.length !== targetWidth) {
     return {
       status: "UNVERIFIED",
       slotAddress: slot.value,
       reason: bytes.ok ? `IAT slot read returned ${bytes.value.length} bytes` : bytes.error.message,
     };
   }
-  const espAssertion = checkpoint.assertions.find((assertion) => assertion.subject.toUpperCase() === "ESP");
+  const espAssertion = checkpoint.assertions.find((assertion) => assertion.subject.toUpperCase() === (pointerSize === 8 ? "RSP" : "ESP"));
   const expectedEsp = espAssertion?.confidence === "EXACT"
-    ? resolveProofExpression(espAssertion.expected, observation.registers, observation.registers, adapter)
-    : { ok: false as const, reason: "API-entry ESP is not exact" };
+    ? resolveProofExpression(espAssertion.expected, observation.registers, observation.registers, adapter, pointerSize)
+    : { ok: false as const, reason: `API-entry ${pointerSize === 8 ? "RSP" : "ESP"} is not exact` };
   return {
     status: expectedEsp.ok ? "VERIFIED" : "UNVERIFIED",
     slotAddress: slot.value,
-    target: uint32le(bytes.value),
+    target: wordLe(bytes.value),
     expectedEsp: expectedEsp.ok ? expectedEsp.value : undefined,
     rawBytes: bytes.value,
     reason: expectedEsp.ok
-      ? "IAT target and API-entry ESP resolved from the observed stop"
+      ? `IAT target and API-entry ${pointerSize === 8 ? "RSP" : "ESP"} resolved from the observed stop`
       : expectedEsp.reason,
   };
 }
@@ -77,6 +85,18 @@ export function captureStdcallFrame(
   const argumentCount = SUPPORTED_ARGUMENT_COUNTS[api];
   if (argumentCount === undefined) {
     return { status: "UNVERIFIED", api, esp, arguments: [], rawBytes: new Uint8Array(), reason: `unsupported API ${api}` };
+  }
+  const registers = adapter.readRegisters();
+  if (registers.pointerSize === 8) {
+    const arguments64 = ["rcx", "rdx", "r8", "r9"].map((name) => register(registers, name));
+    if (arguments64.some((value) => value === undefined)) {
+      return { status: "UNVERIFIED", api, esp, arguments: [], rawBytes: new Uint8Array(), reason: "x64 API argument registers are unavailable" };
+    }
+    const read = adapter.readMemory(esp, 40);
+    if (!read.ok || read.value.length !== 40) {
+      return { status: "UNVERIFIED", api, esp, arguments: [], rawBytes: read.ok ? read.value : new Uint8Array(), reason: read.ok ? `runtime frame read returned ${read.value.length} of 40 bytes` : read.error.message };
+    }
+    return { status: "VERIFIED", api, esp, returnAddress: wordLe(read.value.slice(0, 8)), arguments: arguments64 as bigint[], rawBytes: read.value, reason: "runtime x64 API frame and argument registers captured" };
   }
   const length = (argumentCount + 1) * 4;
   const read = adapter.readMemory(esp, length);
@@ -127,8 +147,9 @@ export function evaluatePostcondition(
   }
   if (frame.arguments.length < 4) return { ...baseResult, reason: "runtime frame is incomplete" };
 
-  const returnValue = register(returnObservation, "eax");
-  if (returnValue === undefined) return { ...baseResult, reason: "EAX return value is unavailable" };
+  const returnRegister = returnObservation.pointerSize === 8 ? "rax" : "eax";
+  const returnValue = register(returnObservation, returnRegister);
+  if (returnValue === undefined) return { ...baseResult, reason: `${returnRegister.toUpperCase()} return value is unavailable` };
   if (returnValue === BigInt(0)) {
     return { ...baseResult, status: "FAILED", returnValue, reason: `${request.api} returned failure` };
   }
@@ -139,8 +160,9 @@ export function evaluatePostcondition(
     return { ...baseResult, status: "FAILED", returnValue, rangeBase, rangeSize, reason: "protected range has zero size" };
   }
   const rangeEnd = rangeBase + rangeSize;
-  if (rangeBase >= DWORD_LIMIT || rangeEnd > DWORD_LIMIT || rangeEnd <= rangeBase) {
-    return { ...baseResult, status: "FAILED", returnValue, rangeBase, rangeSize, reason: "protected range overflows x86 address space" };
+  const limit = returnObservation.pointerSize === 8 ? (BigInt(1) << BigInt(64)) : DWORD_LIMIT;
+  if (rangeBase >= limit || rangeEnd > limit || rangeEnd <= rangeBase) {
+    return { ...baseResult, status: "FAILED", returnValue, rangeBase, rangeSize, reason: "protected range overflows target address space" };
   }
 
   const protections: ObjectiveObservation["protections"] = [];

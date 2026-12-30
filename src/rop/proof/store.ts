@@ -1,19 +1,20 @@
 import { PROOF_RECORD_SCHEMA_VERSION, type ProofEvent, type ProofRecordV1, type ProofSession } from "./types";
 
-function hex32(value: bigint | undefined): string | undefined {
-  return value === undefined ? undefined : `0x${BigInt.asUintN(32, value).toString(16).padStart(8, "0")}`;
+function hexWord(value: bigint | undefined, pointerSize: 4 | 8): string | undefined {
+  return value === undefined ? undefined : `0x${BigInt.asUintN(pointerSize * 8, value).toString(16).padStart(pointerSize * 2, "0")}`;
 }
 
-function jsonSafe(value: unknown): unknown {
-  if (typeof value === "bigint") return hex32(value);
-  if (Array.isArray(value)) return value.map(jsonSafe);
+function jsonSafe(value: unknown, pointerSize: 4 | 8): unknown {
+  if (typeof value === "bigint") return hexWord(value, pointerSize);
+  if (Array.isArray(value)) return value.map((entry) => jsonSafe(entry, pointerSize));
   if (value && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, entry]) => [key, jsonSafe(entry)]));
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, entry]) => [key, jsonSafe(entry, pointerSize)]));
   }
   return value;
 }
 
 export function serializeProofRecord(session: ProofSession): ProofRecordV1 {
+  const pointerSize = session.baselineFingerprint.pointerSize;
   return {
     schemaVersion: PROOF_RECORD_SCHEMA_VERSION,
     sessionId: session.id,
@@ -32,14 +33,14 @@ export function serializeProofRecord(session: ProofSession): ProofRecordV1 {
       assertions: observation.assertions.map((assertion) => ({
         subject: assertion.subject,
         expectedExpression: assertion.expectedExpression,
-        expectedValue: hex32(assertion.expectedValue),
-        observedValue: hex32(assertion.observedValue),
+        expectedValue: hexWord(assertion.expectedValue, pointerSize),
+        observedValue: hexWord(assertion.observedValue, pointerSize),
         status: assertion.status,
         reason: assertion.reason,
         differenceBytes: assertion.differenceBytes,
       })),
     })),
-    events: session.events.map((event) => ({ ...event, detail: jsonSafe(event.detail) as Record<string, unknown> })),
+    events: session.events.map((event) => ({ ...event, detail: jsonSafe(event.detail, pointerSize) as Record<string, unknown> })),
   };
 }
 

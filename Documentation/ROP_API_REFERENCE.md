@@ -12,7 +12,7 @@ dx @$osed().rop.prove("status")
 dx @$osed().rop.prove("cancel")
 ```
 
-Bare `rop.prove()` advances only an active session. A matching EIP is checked before ESP, register, stack, and memory assertions. The first exact mismatch halts. Unknown semantics remain `UNVERIFIED`; they are never counted as matches.
+Bare `rop.prove()` advances only an active session. A matching EIP/RIP is checked before ESP/RSP, register, stack, and memory assertions. The first exact mismatch halts. Unknown semantics remain `UNVERIFIED`; they are never counted as matches.
 
 `executionStatus` describes the gadget path through API entry. `objectiveStatus` describes an optional post-return protection check. They are independent: verified dispatch is not a verified DEP bypass. See [ROP_PROVE_WINDOWS_VALIDATION.md](ROP_PROVE_WINDOWS_VALIDATION.md) for the live acceptance gates.
 

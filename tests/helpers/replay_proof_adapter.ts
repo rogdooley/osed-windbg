@@ -96,10 +96,12 @@ export class ReplayProofAdapter implements ProofDebuggerAdapter {
   readRegisters(): ProofRegisterSnapshot {
     const parsed: Record<string, bigint> = {};
     for (const [name, value] of Object.entries(this.frame.registers)) parsed[name] = parseHex(value);
+    const pointerSize = this.frame.fingerprint.pointerSize;
     return {
-      eip: parsed.eip,
-      esp: parsed.esp,
+      eip: pointerSize === 8 ? parsed.rip : parsed.eip,
+      esp: pointerSize === 8 ? parsed.rsp : parsed.esp,
       registers: parsed,
+      pointerSize,
       exceptionCode: parsed.exceptionCode,
     };
   }

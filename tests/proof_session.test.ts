@@ -16,6 +16,7 @@ function checkpoint(id: number, target: bigint, assertions: ProofCheckpoint["ass
 function linearPlan(): ProofPlan {
   return {
     steps: [],
+    pointerSize: 4,
     checkpoints: [
       checkpoint(0, 0x10001000n),
       checkpoint(1, 0x10002000n, [{
@@ -81,6 +82,7 @@ describe("ProofSessionMachine", () => {
     const machine = new ProofSessionMachine(adapter, new ProofSessionStore());
     const plan: ProofPlan = {
       steps: [],
+      pointerSize: 4,
       checkpoints: [
         checkpoint(0, 0x10001000n),
         {

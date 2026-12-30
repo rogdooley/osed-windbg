@@ -1,4 +1,4 @@
-# `rop.prove()` Windows x86 validation
+# `rop.prove()` Windows validation
 
 Automated replay tests validate prediction, comparison, ownership, fingerprint, and postcondition state transitions. They do not prove that the WinDbg host adapter works against a real process. Run both gates below against the final `dist/osed.js` before treating the feature as exam-ready.
 
@@ -52,3 +52,27 @@ Gate B passes only when API success and executable protection are observed after
 - `STALE_TARGET` requires a new session; do not reuse old observations after a target or module change.
 - After script reload, inspect `bl`, then use `{action:"cancel", orphans:true}`. Full marker and breakpoint identity are revalidated before deletion.
 - An unreadable on-disk image intentionally caps execution at `UNVERIFIED` because target identity is incomplete.
+
+## x64 validation gate
+
+Build the separate PE32+ target from a VS 2022 Developer Command Prompt:
+
+```text
+cmake -S tests\manual\rop_prove_target_x64 -B build\rop-prove-x64 -A x64
+cmake --build build\rop-prove-x64 --config Release
+dumpbin /headers build\rop-prove-x64\Release\rop_prove_target_x64.exe
+```
+
+Confirm `machine (x64)` and a PE32+ optional header. Start the target, attach WinDbg Preview while it waits for input, and load the final bundle. Record the printed gadget and writable page addresses, the target SHA-256, and the `VirtualProtect` IAT slot from `dx @$osed().sc.iat_find("VirtualProtect")`. Confirm the slot contains a full QWORD target with `dq <slot> L1`. Run `dx @$osed().rop.scan_live("rop_prove_target_x64")` and confirm the four printed gadgets resolve to the expected instructions.
+
+For a controlled proof, use the printed writable page as a synthetic stack. Place QWORDs at successive offsets: IAT slot, `proof_deref_rax`, `proof_jmp_rax`, `proof_pop_rax_ret` as the API return address, and four QWORDs of shadow space. Set `RIP` to `proof_pop_rax_ret`, `RSP` to the page base, `RCX` to the page base, `RDX` to `0x1000`, `R8` to `0x40`, and `R9` to a writable DWORD in that page away from the frame. The resulting API-entry `RSP` must be 8 modulo 16. Confirm the stack and registers with `dq` and `r` before starting proof.
+
+Start `rop.prove` with `dx @$osed().rop.prove({mode:"guided", chain:"<pop> <slot> <deref> <jmp>", api:"VirtualProtect", postcondition:true})`, replacing the bracketed values with the full QWORD addresses. At each stop, issue `g` manually and then call bare `dx @$osed().rop.prove()`. Record:
+
+1. The `RIP`, `RSP`, and `RAX` assertions after the pop gadget, including the full 64-bit IAT slot address.
+2. The dynamic breakpoint at the QWORD read from the IAT slot, rather than at the slot or the adjacent dispatch gadget.
+3. The API-entry `RCX/RDX/R8/R9`, return QWORD, and `RSP` alignment; `executionStatus` may be `VERIFIED` while `objectiveStatus` remains `UNVERIFIED`.
+4. The captured API return stop, nonzero `RAX`, and executable protection across the requested range. Compare the reported regions with `!vprot`.
+5. A controlled wrong `RSP` or high-half `RIP` stop that fails or remains unexpected without advancing the checkpoint. Cancel and verify unrelated breakpoints remain.
+
+Save the transcript and exported JSON. This gate is pending until run in a live x64 WinDbg session; replay tests and a host build do not establish it.

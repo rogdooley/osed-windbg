@@ -66,10 +66,20 @@ export class ProofSessionMachine {
     }
 
     const baselineFingerprint = captureProofFingerprint(fingerprintScope(input.plan), this.adapter);
-    if (baselineFingerprint.architecture !== "x86" || baselineFingerprint.pointerSize !== 4) {
-      throw new Error("rop.prove v1 requires an x86 target with a four-byte pointer size.");
+    if (baselineFingerprint.architecture !== "x86" && baselineFingerprint.architecture !== "x64") {
+      throw new Error("rop.prove requires an x86 or x64 target.");
+    }
+    if (baselineFingerprint.pointerSize !== (baselineFingerprint.architecture === "x64" ? 8 : 4)) {
+      throw new Error("Proof target architecture and pointer size disagree.");
+    }
+    if (input.plan.pointerSize !== undefined && input.plan.pointerSize !== baselineFingerprint.pointerSize) {
+      throw new Error("Proof plan pointer size does not match the target.");
     }
     if (input.plan.checkpoints.length === 0) throw new Error("The proof plan has no checkpoints.");
+    const current = this.adapter.readRegisters();
+    if (current.pointerSize !== undefined && current.pointerSize !== baselineFingerprint.pointerSize) {
+      throw new Error("Proof register width does not match the target.");
+    }
 
     sessionCounter += 1;
     const sessionId = input.sessionId ?? `proof-${Date.now().toString(36)}-${sessionCounter}`;
@@ -90,13 +100,12 @@ export class ProofSessionMachine {
     };
     this.store.add(session);
     this.store.appendEvent(session, "session-started", { mode: input.mode, nonce });
-    const current = this.adapter.readRegisters();
     this.priorRegisters.set(session.id, current);
 
     const first = input.plan.checkpoints[0];
-    const target = resolveProofExpression(first.target, current, current, this.adapter);
+    const target = resolveProofExpression(first.target, current, current, this.adapter, baselineFingerprint.pointerSize);
     if (target.ok && target.value === current.eip) {
-      const observation = compareCheckpoint({ checkpoint: first, previous: current, resolvedTarget: target.value }, this.adapter);
+      const observation = compareCheckpoint({ checkpoint: first, previous: current, resolvedTarget: target.value, pointerSize: baselineFingerprint.pointerSize }, this.adapter);
       session.observations.push(observation);
       session.checkpointIndex = 1;
       this.store.appendEvent(session, "checkpoint-observed", { checkpointId: first.id, outcome: observation.outcome });
@@ -131,12 +140,13 @@ export class ProofSessionMachine {
     const targetKey = `${session.id}:${checkpoint.id}`;
     const capturedTarget = this.resolvedTargets.get(targetKey);
     const target = capturedTarget === undefined
-      ? resolveProofExpression(checkpoint.target, previous, previous, this.adapter)
+      ? resolveProofExpression(checkpoint.target, previous, previous, this.adapter, session.baselineFingerprint.pointerSize)
       : { ok: true as const, value: capturedTarget };
     const observation = compareCheckpoint({
       checkpoint,
       previous,
       resolvedTarget: target.ok ? target.value : undefined,
+      pointerSize: session.baselineFingerprint.pointerSize,
     }, this.adapter);
     session.observations.push(observation);
     this.store.appendEvent(session, "checkpoint-observed", {
@@ -209,7 +219,7 @@ export class ProofSessionMachine {
     if (session.checkpointIndex >= session.plan.checkpoints.length) return this.complete(session);
     const checkpoint = session.plan.checkpoints[session.checkpointIndex];
     const previous = this.priorRegisters.get(session.id) ?? this.adapter.readRegisters();
-    const resolved = resolveProofExpression(checkpoint.target, previous, previous, this.adapter);
+    const resolved = resolveProofExpression(checkpoint.target, previous, previous, this.adapter, session.baselineFingerprint.pointerSize);
     if (!resolved.ok) {
       session.state = "UNVERIFIED";
       session.executionStatus = "UNVERIFIED";

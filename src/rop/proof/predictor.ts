@@ -4,6 +4,7 @@ import { parseManualChain } from "../chain_verifier";
 import type { RopCapability, RopGadget } from "../types";
 import { composeSemanticSequence } from "../../semantics/compose";
 import { sequenceFromLiveHit } from "../../semantics/live-provider";
+import { archForPointerSize } from "../../semantics/registers";
 import type { RegisterExpr, SemanticSequence } from "../../semantics/types";
 import type { ProofDebuggerAdapter } from "./adapter";
 import type {
@@ -35,6 +36,10 @@ export function uint32Add(value: bigint, delta: number): bigint {
   return sum >= BigInt(0) ? sum : sum + DWORD_MODULUS;
 }
 
+function pointerAdd(value: bigint, delta: number, pointerSize: 4 | 8): bigint {
+  return BigInt.asUintN(pointerSize * 8, value + BigInt(delta));
+}
+
 function addressKey(address: bigint): string {
   return address.toString(16);
 }
@@ -57,9 +62,9 @@ function descriptorFromGadget(gadget: RopGadget, address: bigint): GadgetDescrip
   };
 }
 
-function descriptorFromLive(address: bigint, instructions: string[]): GadgetDescriptor {
+function descriptorFromLive(address: bigint, instructions: string[], pointerSize: 4 | 8): GadgetDescriptor {
   const sequence = sequenceFromLiveHit({ address, mnemonic: instructions.join(" ; ") });
-  const semantic = composeSemanticSequence(sequence);
+  const semantic = composeSemanticSequence(sequence, archForPointerSize(pointerSize));
   return {
     address,
     semantic,
@@ -73,29 +78,29 @@ function hasExactFlow(semantic: SemanticSequence): boolean {
   return !flow.unknown && flow.conservative.size === 0 && flow.exact.size > 0;
 }
 
-function normalizeChain(input: ProofPlanInput, adapter: ProofDebuggerAdapter): NormalizedChain {
+function normalizeChain(input: ProofPlanInput, adapter: ProofDebuggerAdapter, pointerSize: 4 | 8): NormalizedChain {
   if (Array.isArray(input.chain)) {
     return { steps: input.chain.map((step) => ({ ...step })), live: new Map(), incompleteReasons: [] };
   }
 
-  const parsed = parseManualChain(input.chain);
+  const parsed = parseManualChain(input.chain, pointerSize);
   const live = new Map<string, GadgetDescriptor>();
   const incompleteReasons: string[] = [];
   const steps = parsed.map((step, index): ChainStep => {
-    if (step.value === undefined) return step;
-    const address = BigInt(step.value >>> 0);
+    if (step.value === undefined && step.valueBig === undefined) return step;
+    const address = step.valueBig ?? BigInt(step.value! >>> 0);
     const matches = gadgetsAt(input.corpus, address);
     if (matches.length === 1) {
       return { kind: "gadget", address, comment: `manual gadget ${index}` };
     }
     if (matches.length > 1) {
-      incompleteReasons.push(`manual DWORD ${index} at 0x${address.toString(16)} is ambiguous in the corpus`);
+      incompleteReasons.push(`manual word ${index} at 0x${address.toString(16)} is ambiguous in the corpus`);
       return step;
     }
 
     const disassembly = adapter.disassemble(address, 16);
     if (disassembly.ok && disassembly.value.instructions.length > 0) {
-      const descriptor = descriptorFromLive(address, disassembly.value.instructions);
+      const descriptor = descriptorFromLive(address, disassembly.value.instructions, pointerSize);
       if (hasExactFlow(descriptor.semantic)) {
         live.set(addressKey(address), descriptor);
         return { kind: "gadget", address, comment: `manual live gadget ${index}` };
@@ -118,18 +123,20 @@ function descriptorFor(
   return live.get(addressKey(step.address));
 }
 
-function proofExpression(expr: RegisterExpr, targetRegister: string): ProofValueExpression {
+function proofExpression(expr: RegisterExpr, targetRegister: string, pointerSize: 4 | 8): ProofValueExpression {
   if (expr.kind === "unknown") return { kind: "unknown", reason: `unknown ${targetRegister} transform` };
-  if (expr.kind === "constant") return { kind: "constant", value: BigInt(expr.value >>> 0) };
+  if (expr.kind === "constant") return Number.isSafeInteger(expr.value)
+    ? { kind: "constant", value: BigInt.asUintN(pointerSize * 8, BigInt(expr.value)) }
+    : { kind: "unknown", reason: `${targetRegister} constant exceeds exact numeric precision` };
   if (expr.kind === "memory") {
-    return { kind: "memory-dword", address: proofExpression(expr.address, targetRegister) };
+    return { kind: "memory-dword", address: proofExpression(expr.address, targetRegister, pointerSize), ...(expr.width === undefined ? {} : { width: expr.width }) };
   }
 
   if (expr.offset.kind !== "constant") {
     return { kind: "unknown", reason: `${targetRegister} has a register-dependent offset` };
   }
   if (expr.base === "none") {
-    return { kind: "constant", value: uint32Add(BigInt(0), expr.offset.value) };
+    return { kind: "constant", value: pointerAdd(BigInt(0), expr.offset.value, pointerSize) };
   }
   const register = expr.base === "self" ? targetRegister : expr.base;
   return expr.offset.value === 0
@@ -143,10 +150,11 @@ function isIdentityExpression(expression: ProofValueExpression, register: string
     && expression.checkpoint === "before";
 }
 
-function transitionAssertions(semantic: SemanticSequence): ProofAssertionTemplate[] {
+function transitionAssertions(semantic: SemanticSequence, pointerSize: 4 | 8): ProofAssertionTemplate[] {
+  const stack = pointerSize === 8 ? "rsp" : "esp";
   const assertions: ProofAssertionTemplate[] = [];
   for (const [register, transform] of Object.entries(semantic.summary.registerTransforms)) {
-    const expected = proofExpression(transform, register);
+    const expected = proofExpression(transform, register, pointerSize);
     if (isIdentityExpression(expected, register)) continue;
     const exact = expected.kind !== "unknown";
     assertions.push({
@@ -154,12 +162,12 @@ function transitionAssertions(semantic: SemanticSequence): ProofAssertionTemplat
       expected,
       confidence: exact ? "EXACT" : "UNKNOWN",
       evidence: semantic.instructionSemantics.flatMap((entry) => entry.evidence),
-      required: register === "esp" || exact,
+      required: register === stack || exact,
     });
   }
   return assertions.sort((left, right) => {
-    if (left.subject === "ESP") return -1;
-    if (right.subject === "ESP") return 1;
+    if (left.subject === stack.toUpperCase()) return -1;
+    if (right.subject === stack.toUpperCase()) return 1;
     return left.subject.localeCompare(right.subject);
   });
 }
@@ -176,7 +184,7 @@ function capability(descriptor: GadgetDescriptor, kind: RopCapability["kind"]): 
   return descriptor.capabilities.find((entry) => entry.kind === kind);
 }
 
-function combineSemantics(first: GadgetDescriptor, second: GadgetDescriptor): SemanticSequence {
+function combineSemantics(first: GadgetDescriptor, second: GadgetDescriptor, pointerSize: 4 | 8): SemanticSequence {
   const sequence = {
     ...first.semantic.instructionSequence,
     id: `${first.semantic.instructionSequence.id}+${second.semantic.instructionSequence.id}`,
@@ -186,23 +194,26 @@ function combineSemantics(first: GadgetDescriptor, second: GadgetDescriptor): Se
       ...second.semantic.instructionSequence.instructions,
     ],
   };
-  return composeSemanticSequence(sequence);
+  return composeSemanticSequence(sequence, archForPointerSize(pointerSize));
 }
 
-function memoryReadTarget(descriptor: GadgetDescriptor, register: string): ProofValueExpression | undefined {
+function memoryReadTarget(descriptor: GadgetDescriptor, register: string, pointerSize: 4 | 8): ProofValueExpression | undefined {
   const transform = descriptor.semantic.summary.registerTransforms[register as keyof typeof descriptor.semantic.summary.registerTransforms];
   if (!transform || transform.kind !== "memory") return undefined;
-  const address = proofExpression(transform.address, register);
-  return address.kind === "unknown" ? undefined : { kind: "memory-dword", address };
+  const address = proofExpression(transform.address, register, pointerSize);
+  return address.kind === "unknown" ? undefined : {
+    kind: "memory-dword", address, ...(transform.width === undefined ? {} : { width: transform.width }),
+  };
 }
 
-function pivotTarget(descriptor: GadgetDescriptor): { target: ProofValueExpression; assertions: ProofAssertionTemplate[] } | undefined {
+function pivotTarget(descriptor: GadgetDescriptor, pointerSize: 4 | 8): { target: ProofValueExpression; assertions: ProofAssertionTemplate[] } | undefined {
   const flow = descriptor.semantic.summary.flowEffects.values;
   if (flow.unknown || !flow.exact.has("RETURN")) return undefined;
-  const espTransform = descriptor.semantic.summary.registerTransforms.esp;
-  const finalEsp = proofExpression(espTransform, "esp");
+  const stack = pointerSize === 8 ? "rsp" : "esp";
+  const espTransform = descriptor.semantic.summary.registerTransforms[stack];
+  const finalEsp = proofExpression(espTransform, stack, pointerSize);
   if (finalEsp.kind !== "register" && finalEsp.kind !== "register-offset") return undefined;
-  if (finalEsp.register === "esp") return undefined;
+  if (finalEsp.register === stack) return undefined;
 
   const last = descriptor.semantic.instructionSemantics[descriptor.semantic.instructionSemantics.length - 1];
   if (!last || last.stackDelta.values.unknown || last.stackDelta.values.exact.size !== 1) return undefined;
@@ -214,7 +225,7 @@ function pivotTarget(descriptor: GadgetDescriptor): { target: ProofValueExpressi
       : { kind: "register-offset", register: finalEsp.register, checkpoint: "before", offset: finalEsp.offset - returnDelta };
   return {
     target: { kind: "memory-dword", address: targetAddress },
-    assertions: transitionAssertions(descriptor.semantic),
+    assertions: transitionAssertions(descriptor.semantic, pointerSize),
   };
 }
 
@@ -225,7 +236,13 @@ function semanticIncomplete(descriptor: GadgetDescriptor): boolean {
 }
 
 export function buildProofPlan(input: ProofPlanInput, adapter: ProofDebuggerAdapter): ProofPlan {
-  const normalized = normalizeChain(input, adapter);
+  const snapshot = adapter.readRegisters();
+  if (input.pointerSize !== undefined && snapshot.pointerSize !== undefined && input.pointerSize !== snapshot.pointerSize) {
+    throw new Error("Proof input pointer size does not match the debugger target.");
+  }
+  const pointerSize = input.pointerSize ?? snapshot.pointerSize;
+  if (pointerSize === undefined) throw new Error("Proof target pointer size is unavailable.");
+  const normalized = normalizeChain(input, adapter, pointerSize);
   const incompleteReasons = [...normalized.incompleteReasons];
   const descriptors = normalized.steps
     .map((step, stepIndex) => ({ stepIndex, descriptor: descriptorFor(step, input.corpus, normalized.live) }))
@@ -259,18 +276,18 @@ export function buildProofPlan(input: ProofPlanInput, adapter: ProofDebuggerAdap
       ? capability(next.descriptor, "DISPATCH_JMP_REGISTER")
       : undefined;
     if (next && memoryRead?.register && dispatch?.register === memoryRead.register) {
-      const target = memoryReadTarget(descriptor, memoryRead.register);
+      const target = memoryReadTarget(descriptor, memoryRead.register, pointerSize);
       if (!target) {
         incompleteReasons.push(`IAT dispatch at 0x${descriptor.address.toString(16)} has an unresolved memory target`);
         break;
       }
-      const combined = combineSemantics(descriptor, next.descriptor);
+      const combined = combineSemantics(descriptor, next.descriptor, pointerSize);
       checkpoints.push({
         id: checkpoints.length,
         stepIndex: next.stepIndex,
         label: `${input.api ?? "resolved"} API entry`,
         target,
-        assertions: transitionAssertions(combined),
+        assertions: transitionAssertions(combined, pointerSize),
         provenance: provenance(descriptor, next.descriptor),
         dynamic: true,
       });
@@ -278,7 +295,7 @@ export function buildProofPlan(input: ProofPlanInput, adapter: ProofDebuggerAdap
       continue;
     }
 
-    const pivot = pivotTarget(descriptor);
+    const pivot = pivotTarget(descriptor, pointerSize);
     if (pivot) {
       if (next) {
         targetOverride = pivot.target;
@@ -297,13 +314,14 @@ export function buildProofPlan(input: ProofPlanInput, adapter: ProofDebuggerAdap
       continue;
     }
 
-    incoming = transitionAssertions(descriptor.semantic);
+    incoming = transitionAssertions(descriptor.semantic, pointerSize);
   }
 
   return {
     steps: normalized.steps,
     checkpoints,
     api: input.api,
+    pointerSize,
     incompleteReasons,
   };
 }

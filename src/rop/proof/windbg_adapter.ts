@@ -2,6 +2,7 @@ import { memoryRegion } from "../../analysis/memory";
 import { decodeProtectValue, executeDebuggerCommand, readMemory } from "../../core/memory";
 import type { ProofDebuggerAdapter } from "./adapter";
 import { Sha256 } from "./fingerprint";
+import { getPointerSize } from "../../core/memory";
 import type {
   AdapterResult,
   BreakpointSnapshot,
@@ -24,7 +25,14 @@ function bigintValue(value: unknown): bigint | undefined {
   try {
     if (typeof value === "bigint") return value;
     if (typeof value === "number") return BigInt(value);
-    if (typeof value === "string") return BigInt(value.replace(/`/g, ""));
+    if (typeof value === "string") {
+      const raw = value.trim();
+      if (/^0x[0-9a-f]+$/i.test(raw)) return BigInt(raw);
+      if (/^[0-9a-f`]+$/i.test(raw) && (raw.includes("`") || /[a-f]/i.test(raw) || raw.length >= 8)) {
+        return BigInt(`0x${raw.replace(/`/g, "")}`);
+      }
+      return BigInt(raw);
+    }
     if (value && typeof value === "object") {
       const record = value as Record<string, unknown>;
       return bigintValue(record.value ?? record.Value ?? String(value));
@@ -94,16 +102,22 @@ function hashFile(path: string): string | undefined {
 
 export class WinDbgProofAdapter implements ProofDebuggerAdapter {
   readRegisters(): ProofRegisterSnapshot {
+    const pointerSize = getPointerSize();
     const hostAny = host as { currentThread?: Record<string, unknown> };
     const thread = hostAny.currentThread ?? {};
     const registers = ((thread.Registers as Record<string, unknown> | undefined)?.User ?? {}) as Record<string, unknown>;
     const parsed: Record<string, bigint> = {};
-    for (const name of ["eip", "esp", "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp"]) {
+    const names = pointerSize === 8
+      ? ["rip", "rsp", "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
+      : ["eip", "esp", "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp"];
+    for (const name of names) {
       const value = bigintValue(registers[name] ?? registers[name.toUpperCase()]);
-      if (value !== undefined) parsed[name] = BigInt.asUintN(32, value);
+      if (value !== undefined) parsed[name] = BigInt.asUintN(pointerSize * 8, value);
     }
-    if (parsed.eip === undefined || parsed.esp === undefined) throw new Error("Unable to read x86 EIP/ESP from the current thread.");
-    return { eip: parsed.eip, esp: parsed.esp, registers: parsed };
+    const ip = pointerSize === 8 ? parsed.rip : parsed.eip;
+    const sp = pointerSize === 8 ? parsed.rsp : parsed.esp;
+    if (ip === undefined || sp === undefined) throw new Error(`Unable to read ${pointerSize === 8 ? "RIP/RSP" : "EIP/ESP"} from the current thread.`);
+    return { eip: ip, esp: sp, registers: parsed, pointerSize };
   }
 
   readMemory(address: bigint, length: number): AdapterResult<Uint8Array> {
@@ -191,7 +205,7 @@ export class WinDbgProofAdapter implements ProofDebuggerAdapter {
         if (!result.ok) { incompleteReasons.push(result.error.message); return []; }
         return [{ address, region: result.value }];
       });
-      const is64 = process.Is64Bit === true || String(process.Machine ?? "").toLowerCase().includes("64");
+      const is64 = getPointerSize() === 8;
       return ok({
         processId: bigintValue(process.Id ?? process.ProcessId) ?? BigInt(0),
         threadId: bigintValue(thread.Id ?? thread.ThreadId) ?? BigInt(0),

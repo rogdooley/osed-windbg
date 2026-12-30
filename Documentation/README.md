@@ -44,7 +44,7 @@ That sequence shows the script’s value without requiring any prior setup beyon
 
 - WinDbg Preview (modern JavaScript provider)
 - Node.js 20+
-- x86 for the full classic OSED workflow; x64 for memory, landing, PE/import/export, math, triage context, and RSP gadget evidence.
+- x86 for the full classic OSED workflow; x64 for memory, landing, PE/import/export, math, triage context, RSP gadget evidence, semantic ROP synthesis, verification, and replay-tested `rop.prove()`. Live x64 proof validation remains pending.
 
 ## Install and Build
 
@@ -107,7 +107,7 @@ For the end-to-end ROP builder workflow and its live validation boundaries, see
 
 For the normative dependency and evidence rules governing `src/analysis/`, see `Documentation/ANALYSIS_ARCHITECTURE.md`.
 
-For the replay/live evidence boundary and required Windows x86 gates, see `Documentation/ROP_PROVE_WINDOWS_VALIDATION.md`. Automated tests do not substitute for those live gates.
+For the replay/live evidence boundary and Windows x86 and x64 gates, see `Documentation/ROP_PROVE_WINDOWS_VALIDATION.md`. Automated tests do not substitute for those live gates.
 
 ## Troubleshooting
 

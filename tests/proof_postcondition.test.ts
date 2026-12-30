@@ -102,7 +102,7 @@ describe("IAT dispatch and DEP postconditions", () => {
       sessionId: "post",
       nonce: "n",
       plan: {
-        steps: [], api: "VirtualProtect", incompleteReasons: [],
+        steps: [], api: "VirtualProtect", pointerSize: 4, incompleteReasons: [],
         checkpoints: [{ id: 0, stepIndex: 0, label: "deref", target: { kind: "constant", value: 0x10006000n }, assertions: [], provenance: [], dynamic: false }, dispatch],
       },
     });
