@@ -15,7 +15,7 @@ including development before this project moved out of `OSED-Toolkit`.
 
 - WinDbg Preview (WinDbgX) with DbgModel/JavaScript support
 - x86 target for the full classic OSED workflow.
-- x64 target for memory/landing evidence, PE/import/export helpers, math, triage context, `JMP/CALL RSP`, x64 stack-pivot scanning, and semantic ROP synthesis: REX-aware gadget discovery, 64-bit value construction, Microsoft `__fastcall` call-frame synthesis (RCX/RDX/R8/R9 + 32-byte shadow space + 16-byte alignment), and an arch-aware chain verifier with `<Q` QWORD Python output.
+- x64 target for memory/landing evidence, PE/import/export helpers, math, triage context, `JMP/CALL RSP`, x64 stack-pivot scanning, and semantic ROP synthesis: REX-aware gadget discovery, 64-bit value construction, Microsoft `__fastcall` call-frame synthesis (RCX/RDX/R8/R9 + 32-byte shadow space + 16-byte alignment), an arch-aware chain verifier with `<Q` QWORD Python output, and replay-tested `rop.prove()` checkpoints and supported API postconditions. The x64 live validation gate remains pending.
 
 ---
 
@@ -243,7 +243,7 @@ dx @$osed().rop.export(1, "C:\\exploit\\rop.py")      ; write to file
 
 #### Automated chain generation
 
-`rop.generate` and `rop.build` automate the full pipeline — scan through a working exploit Python script in a single call.
+On x86 targets, `rop.generate` and `rop.build` assemble ROP chain candidates and Python exploit scaffolding from an active corpus. Validate addresses, placeholders, and runtime behavior in the target debugger.
 
 ```
 dx @$osed().rop.generate({api: "VirtualAlloc", module: "essfunc", badchars: "00 0A 0D"})
@@ -294,9 +294,9 @@ dx @$osed().rop.corpus.report("C:\\labs\\rop-gadgets.txt")
 
 After a target relaunch, use `rop.corpus.rescan()` to rebuild the live corpus
 with its prior bad-character set. For a generated chain, inspect a specific
-gadget with `rop.gadget_info(address)`, review the DWORD layout with
+gadget with `rop.gadget_info(address)`, review the DWORD/QWORD layout with
 `rop.memory_plan()`, run `rop.verify()`, and use `rop.prove("guided")` for
-stop-by-stop debugger evidence. `rop.prove` does not continue the process.
+stop-by-stop debugger evidence on x86 or x64. `rop.prove` does not continue the process.
 
 #### Pivot finder
 

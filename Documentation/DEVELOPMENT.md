@@ -7,6 +7,8 @@
 - If alias registration is rejected by the host, the script still loads and exposes the fallback global object.
 - `@$osed().<command>(...)` dispatches through `registry.execute`.
 - Shared `validation.ts` enforces schema and unknown-key rejection.
+- `bindApi()` creates public command adapters once per binding. `commands/rop_generate.ts` reads live corpus and triage state through callbacks on each call; `commands/rop_prove.ts` retains one proof controller across start and advance calls. `initialize()` and reload create a new proof store and binding together.
+- `rop/generate_python.ts` formats the resolved `rop.generate` inputs without debugger access. Keep corpus discovery, encoding, logging, and result state in the command adapter.
 
 ## Add a New Command (<=10 steps)
 

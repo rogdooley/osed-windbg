@@ -1,6 +1,8 @@
 import { describe, expect, test } from "vitest";
 import { initializeScript } from "../src/index";
 import { buildCapabilityIndexFromRpPlusText } from "../src/rop";
+import { createRopProveCommand } from "../src/commands/rop_prove";
+import { toDxResult } from "../src/core/dx_result";
 import {
   ProofController,
   ProofSessionStore,
@@ -19,10 +21,11 @@ function installMinimalHost(): void {
   };
 }
 
+const corpus = buildCapabilityIndexFromRpPlusText("0x10001000: pop eax ; ret ;\n0x10002000: ret ;", {
+  provenance: { module: "proof.dll", executable: "EXACT", writable: "CONSERVATIVE", aslr: "CONSERVATIVE", rebaseable: "CONSERVATIVE" },
+});
+
 describe("ProofController", () => {
-  const corpus = buildCapabilityIndexFromRpPlusText("0x10001000: pop eax ; ret ;\n0x10002000: ret ;", {
-    provenance: { module: "proof.dll", executable: "EXACT", writable: "CONSERVATIVE", aslr: "CONSERVATIVE", rebaseable: "CONSERVATIVE" },
-  });
   test("bare prove requires an active session", () => {
     const controller = new ProofController({
       adapter: new ReplayProofAdapter(fixture as ReplayFixture),
@@ -57,6 +60,35 @@ describe("ProofController", () => {
     expect(controller.execute({ action: "history" }).history).toHaveLength(1);
     expect(controller.execute({ action: "cancel" }).session?.state).toBe("CANCELLED");
     expect(controller.execute({ action: "cancel", orphans: true }).orphanResults).toEqual([]);
+  });
+});
+
+describe("RopProveCommand", () => {
+  test("preserves the entry snapshot across separate public calls", () => {
+    const replay = structuredClone(fixture) as ReplayFixture;
+    replay.frames[0].memory["0x0012ff00"] = "41414141";
+    replay.frames[1].memory["0x0012ff00"] = "41414141";
+    const adapter = new ReplayProofAdapter(replay);
+    const store = new ProofSessionStore();
+    const prove = createRopProveCommand({
+      adapter,
+      store,
+      getDefaultInput: () => ({ chain: "10001000 41414141 10002000", corpus }),
+      renderRows: () => undefined,
+      setResult: () => undefined,
+      help: () => toDxResult("Help", []),
+    });
+
+    prove("guided");
+    expect(store.active()?.state).toBe("ARMED");
+    adapter.advanceStop();
+    const result = prove();
+
+    expect(store.latest()?.executionStatus).toBe("VERIFIED");
+    expect(result.rows[0]).toMatchObject({ Execution: "VERIFIED", Checkpoint: "2/2" });
+    expect(store.latest()?.observations[1].assertions).toContainEqual(expect.objectContaining({
+      subject: "ESP", status: "VERIFIED", expectedValue: 0x12ff08n,
+    }));
   });
 });
 

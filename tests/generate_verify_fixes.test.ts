@@ -200,6 +200,18 @@ describe("rop.generate — numeric buf and retAddr coercion", () => {
   });
 });
 
+describe("rop.generate — architecture guard", () => {
+  test("rejects x64 before building a DWORD call frame", () => {
+    installMinimalHost();
+    (globalThis as unknown as { host: { currentProcess: { Is64Bit: boolean } } }).host.currentProcess.Is64Bit = true;
+    initializeScript();
+    const rop = getOsed().rop as { generate: (...args: unknown[]) => { rows: Array<Record<string, string>> } };
+    const result = rop.generate({ api: "VirtualProtect", iatSlot: "0x0000000140001000" });
+    expect(result.rows[0].Error).toMatch(/x86 targets only/);
+    expect((getOsed().last_result as () => { success: boolean; errors: string[] })()).toMatchObject({ success: false });
+  });
+});
+
 describe("rop.generate — code cave writable filter", () => {
   test("only caves with writable === true are selected", () => {
     const findings = [
