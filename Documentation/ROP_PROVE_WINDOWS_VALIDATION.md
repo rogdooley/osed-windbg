@@ -26,7 +26,7 @@ Record the executable SHA-256, module base, gadget addresses, IAT slot, and `!vp
 ## Gate A: guided gadget and IAT proof
 
 1. Generate or supply a chain containing the exported dereference and dispatch sequence.
-2. Start through `dx @$osed().rop.prove("guided")`.
+2. Start through `dx @$osed().rop.prove("guided", "<pop> <slot> <deref> <jmp>")`, or `dx @$osed().rop.prove("guided")` for the last `rop.generate` result. Confirm the Gadgets column counts every gadget in the chain (3 of 4 words here).
 3. Confirm exactly one proof-marked one-shot breakpoint appears in `bl`.
 4. Issue `g` yourself. After each stop run bare `dx @$osed().rop.prove()`.
 5. At the dereference boundary, record EAX as the slot address, `dd eax L1` as the little-endian API target, and the next proof breakpoint. It must be at the slot contents, not the slot address or adjacent `jmp eax` gadget.
@@ -37,12 +37,12 @@ Gate A passes only when real stop states match, the dynamic target came from `[E
 
 ## Gate B: runtime DEP postcondition
 
-1. Start a supported `VirtualProtect` or `VirtualAlloc` proof with `postcondition:true`.
+1. Start a supported `VirtualProtect` or `VirtualAlloc` proof with the DEP check on: `dx @$osed().rop.prove("guided", "<pop> <slot> <deref> <jmp>", "VirtualProtect", true)`. End the chain at the dispatch gadget; the return address and arguments belong on the stack, not in this argument.
 2. At API entry, record the actual stack DWORDs. `VirtualProtect` uses runtime `lpAddress` and `dwSize`; `VirtualAlloc` uses returned EAX as the checked base.
 3. Confirm `executionStatus` can be `VERIFIED` while `objectiveStatus` remains `UNVERIFIED` in `POSTCONDITION_ARMED`.
 4. Issue `g` yourself, then call bare `rop.prove()` at the captured return address.
 5. Compare the reported regions with `!vprot` across the complete runtime range.
-6. Export the record with `{action:"export", path:"C:\\exam-notes\\proof.json"}` and optionally `format:"markdown"`.
+6. Export the record with `dx @$osed().rop.prove("export", "C:\\exam-notes\\proof.json")`. A path ending in `.md` writes Markdown instead.
 
 Gate B passes only when API success and executable protection are observed after return. Reaching the API is not a verified DEP bypass.
 
@@ -50,7 +50,7 @@ Gate B passes only when API success and executable protection are observed after
 
 - Unexpected stops do not consume a checkpoint.
 - `STALE_TARGET` requires a new session; do not reuse old observations after a target or module change.
-- After script reload, inspect `bl`, then use `{action:"cancel", orphans:true}`. Full marker and breakpoint identity are revalidated before deletion.
+- After script reload, inspect `bl`, then use `dx @$osed().rop.prove("cancel", true)`. Full marker and breakpoint identity are revalidated before deletion.
 - An unreadable on-disk image intentionally caps execution at `UNVERIFIED` because target identity is incomplete.
 
 ## x64 validation gate
@@ -67,7 +67,7 @@ Confirm `machine (x64)` and a PE32+ optional header. Start the target, attach Wi
 
 For a controlled proof, use the printed writable page as a synthetic stack. Place QWORDs at successive offsets: IAT slot, `proof_deref_rax`, `proof_jmp_rax`, `proof_pop_rax_ret` as the API return address, and four QWORDs of shadow space. Set `RIP` to `proof_pop_rax_ret`, `RSP` to the page base, `RCX` to the page base, `RDX` to `0x1000`, `R8` to `0x40`, and `R9` to a writable DWORD in that page away from the frame. The resulting API-entry `RSP` must be 8 modulo 16. Confirm the stack and registers with `dq` and `r` before starting proof.
 
-Start `rop.prove` with `dx @$osed().rop.prove({mode:"guided", chain:"<pop> <slot> <deref> <jmp>", api:"VirtualProtect", postcondition:true})`, replacing the bracketed values with the full QWORD addresses. At each stop, issue `g` manually and then call bare `dx @$osed().rop.prove()`. Record:
+Start `rop.prove` with `dx @$osed().rop.prove("guided", "<pop> <slot> <deref> <jmp>", "VirtualProtect", true)`, replacing the bracketed values with the full QWORD addresses. At each stop, issue `g` manually and then call bare `dx @$osed().rop.prove()`. Record:
 
 1. The `RIP`, `RSP`, and `RAX` assertions after the pop gadget, including the full 64-bit IAT slot address.
 2. The dynamic breakpoint at the QWORD read from the IAT slot, rather than at the slot or the adjacent dispatch gadget.

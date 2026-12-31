@@ -151,6 +151,8 @@ export interface ProofCheckpoint {
   assertions: ProofAssertionTemplate[];
   provenance: Array<{ address?: bigint; module?: string; instructions: string[] }>;
   dynamic: boolean;
+  /** Set when the stop is the API reached through an IAT dispatch. */
+  apiEntry?: boolean;
 }
 
 export interface ProofAssertionObservation {

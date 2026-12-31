@@ -17,6 +17,15 @@ dx @$osed().rop.generate("VirtualProtect")
 dx @$osed().rop.prove("guided")
 ```
 
+To prove a chain you built yourself, scan its module and pass the words as a string. This also works on x64:
+
+```text
+dx @$osed().rop.scan_live("essfunc", "00 0A 0D")
+dx @$osed().rop.prove("guided", "<gadget> <value> <gadget> ...")
+```
+
+Check the Gadgets column. It shows how many words were recognized as gadgets, and an unrecognized gadget is treated as data. To check that memory became executable, end the chain at the IAT dispatch gadget and add `"VirtualProtect", true` or `"VirtualAlloc", true`.
+
 The extension arms one checkpoint and stops. You issue `g` manually, then call bare `rop.prove()` to examine the stop. An unexpected breakpoint or exception is recorded without consuming the expected checkpoint. Observe mode follows the same next-checkpoint rule without installing breakpoints.
 
 At the IAT boundary the extension reads exactly four bytes from the address held in the slot register and uses the little-endian DWORD as the API-entry target. After API entry, an optional postcondition captures the real stdcall frame and waits separately for the API return. This preserves the distinction between reaching an API and observing the requested protection change.

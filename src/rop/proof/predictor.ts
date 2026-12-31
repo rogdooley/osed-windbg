@@ -290,6 +290,7 @@ export function buildProofPlan(input: ProofPlanInput, adapter: ProofDebuggerAdap
         assertions: transitionAssertions(combined, pointerSize),
         provenance: provenance(descriptor, next.descriptor),
         dynamic: true,
+        apiEntry: true,
       });
       position += 1;
       continue;

@@ -2,6 +2,7 @@ import type { CapabilityIndex } from "../capabilities";
 import type { ChainStep } from "../chain";
 import type { ProofDebuggerAdapter } from "./adapter";
 import { buildProofPlan } from "./predictor";
+import { canonicalApi, supportsPostcondition } from "./postcondition";
 import { ProofSessionMachine } from "./session";
 import { ProofSessionStore, renderProofMarkdown, serializeProofRecord } from "./store";
 import type { OrphanCleanupResult, ProofMode, ProofPlanInput, ProofSession } from "./types";
@@ -46,7 +47,7 @@ export class ProofController {
     try {
       if (options === undefined) {
         if (!this.dependencies.store.active()) {
-          return { success: false, error: "No active proof session. Start one with rop.prove({mode:\"guided\"})." };
+          return { success: false, error: "No active proof session. Start one with rop.prove(\"guided\")." };
         }
         return this.outcome(this.machine.observeAndAdvance());
       }
@@ -86,14 +87,27 @@ export class ProofController {
       const inherited = this.dependencies.getDefaultInput();
       const chain = options.chain ?? inherited?.chain;
       if (chain === undefined) {
-        return { success: false, error: "No chain to prove. Run rop.generate first or pass {chain: ...}." };
+        return { success: false, error: "No chain to prove. Run rop.generate first or pass one: rop.prove(\"guided\", \"<chain>\")." };
       }
       const input: ProofPlanInput = {
         chain,
         corpus: this.dependencies.getCorpus?.() ?? inherited?.corpus,
-        api: options.api ?? inherited?.api,
+        // A supplied chain is unrelated to the API of the last generated one.
+        api: canonicalApi(options.api ?? (options.chain === undefined ? inherited?.api : undefined)),
       };
       const plan = buildProofPlan(input, this.dependencies.adapter);
+      if (plan.checkpoints.length === 0) {
+        return { success: false, error: "No chain word matches a known gadget. Run rop.scan_live on the gadget module first." };
+      }
+      if (options.postcondition === true) {
+        if (!supportsPostcondition(input.api)) {
+          return { success: false, error: `The DEP check supports VirtualProtect and VirtualAlloc, not ${input.api ?? "an unspecified API"}.` };
+        }
+        // The runtime frame is read at the last checkpoint, so that must be the API entry.
+        if (!plan.checkpoints[plan.checkpoints.length - 1].apiEntry) {
+          return { success: false, error: "The DEP check needs a chain that ends at the IAT dispatch (a load through the slot, then jmp to that register). Leave out the words after the dispatch gadget." };
+        }
+      }
       const session = this.machine.start({
         mode: options.mode ?? "guided",
         plan,

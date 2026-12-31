@@ -62,7 +62,7 @@ export class ProofSessionMachine {
     if (this.store.active()) throw new Error("A ROP proof session is already active.");
     const orphans = this.markerBreakpoints().filter((entry) => MARKER_V1.test(entry.marker));
     if (orphans.length > 0) {
-      throw new Error(`Found ${orphans.length} orphaned rop.prove breakpoint(s). Run rop.prove({action:\"cancel\", orphans:true}).`);
+      throw new Error(`Found ${orphans.length} orphaned rop.prove breakpoint(s). Run rop.prove(\"cancel\", true).`);
     }
 
     const baselineFingerprint = captureProofFingerprint(fingerprintScope(input.plan), this.adapter);
@@ -120,7 +120,7 @@ export class ProofSessionMachine {
 
   observeAndAdvance(): ProofSession {
     const session = this.store.active();
-    if (!session) throw new Error("No active proof session. Start one with rop.prove({mode:\"guided\"}).");
+    if (!session) throw new Error("No active proof session. Start one with rop.prove(\"guided\").");
     if (session.state === "POSTCONDITION_ARMED") return this.observePostcondition(session);
     if (session.checkpointIndex >= session.plan.checkpoints.length) return this.complete(session);
 

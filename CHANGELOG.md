@@ -7,6 +7,16 @@ first appeared or materially changed; they are not package release dates.
 
 ## Timeline
 
+### 2026-12-31 - Supplied chains in rop.prove
+
+- `rop.prove` takes a chain, API, and DEP check as plain arguments. Previously
+  these needed an options object, which `dx` cannot pass, so x64 proofs and the
+  DEP check could not be started from WinDbg.
+- Added a Gadgets column, and errors for mistyped words, chains with no known
+  gadgets, and chains the DEP check cannot follow. `rop.prove("export", path)`
+  now accepts the path as its second argument.
+- Tested by replay only; the live x86 and x64 gates have not been run.
+
 ### 2026-12-25 - x64 semantic ROP synthesis
 
 - Made the semantic ROP backend architecture-aware end-to-end while keeping x86

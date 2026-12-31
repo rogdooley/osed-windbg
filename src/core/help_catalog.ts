@@ -294,15 +294,17 @@ export const NAMESPACE_HELP_ENTRIES: HelpEntry[] = [
   {
     name: "rop.prove",
     description: "Guided debugger-backed ROP proof. Predicts one checkpoint at a time, optionally owns one one-shot breakpoint, and never resumes execution. Reports gadget execution separately from the DEP objective.",
-    usage: 'dx @$osed().rop.prove(modeOrAction?)',
+    usage: 'dx @$osed().rop.prove(modeOrAction?, chain?, api?, checkDep?)',
     examples: [
       'dx @$osed().rop.prove("guided")',
+      'dx @$osed().rop.prove("guided", "10022D64 1005D060 10027F59 100371E9", "VirtualProtect", true)',
       'dx @$osed().rop.prove("observe")',
       'dx @$osed().rop.prove()',
       'dx @$osed().rop.prove("status")',
       'dx @$osed().rop.prove("cancel")',
-      'dx @$osed().rop.prove("export")',
+      'dx @$osed().rop.prove("export", "C:\\\\labs\\\\proof.json")',
     ],
+    details: 'Without a chain, uses the last rop.generate result. A chain is space-separated hex words. Run rop.scan_live on its module first: the Gadgets column shows how many words were recognized, and an unrecognized gadget is treated as data. checkDep supports VirtualProtect and VirtualAlloc, and needs a chain that ends at the IAT dispatch. Use ("cancel", true) to clear breakpoints left by an earlier session.',
     seeAlso: ["rop.generate", "rop.verify"],
   },
   {

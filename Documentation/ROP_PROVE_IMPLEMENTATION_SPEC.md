@@ -40,16 +40,16 @@ Version 1 shall not:
 
 The namespace additions are:
 
-- `rop.prove("guided")`
-- `rop.prove("observe")`
+- `rop.prove("guided", chain?, api?, checkDep?)`
+- `rop.prove("observe", chain?, api?, checkDep?)`
 - `rop.prove()`
 - `rop.prove("status")`
 - `rop.prove("cancel")`
 - `rop.prove("cancel", true)`
 - `rop.prove("history")`
-- `rop.prove("export", false, path)`
+- `rop.prove("export", path)`
 
-Pass `"guided"` or `"observe"` to start a session; omitting the argument advances an existing session. The proof input comes from the last successful `rop.generate()` result. `api` inherits that result's `resolvedApi` when available and is otherwise required for an API-specific postcondition. `rop.prove("export", false, path)` exports JSON.
+Pass `"guided"` or `"observe"` to start a session; omitting the argument advances an existing session. Without `chain`, the proof input and `api` come from the last successful `rop.generate()` result. A supplied chain never inherits that API. `checkDep` requires `VirtualProtect` or `VirtualAlloc` and a plan whose last checkpoint is the API entry. `rop.prove("export", path)` writes JSON, or Markdown when the path ends in `.md`.
 
 Starting a session uses the supplied chain or, when omitted, the last successful `rop.generate()` chain. A manual chain may be supplied as `ChainStep[]` or as the existing DWORD string form. A string is eligible for proof only when each executed gadget address resolves unambiguously through the loaded corpus or live disassembly processed by the existing semantics pipeline. Unresolved placeholders are preserved as evidence and prevent a complete verification when they affect flow, ESP, or required assertions.
 
@@ -57,7 +57,7 @@ A bare `rop.prove()` means only "examine the current stop and advance the active
 
 Starting while another session is active is also a no-op error; the caller must finish or cancel the active session. At start, if current EIP already equals checkpoint zero, that entry is observed immediately and guided mode arms checkpoint one. Otherwise guided mode arms checkpoint zero. Observe mode records no unexpected stop during creation; its first bare call applies the matching rule in section 7.
 
-`status` and `history` are read-only. Default `cancel` removes only a breakpoint whose current ID, address, and ownership marker still match the active session. `cancel` with `orphans:true` additionally performs the orphan-reclamation procedure in section 7. `export` is the only operation that writes proof records to disk.
+`status` and `history` are read-only. Default `cancel` removes only a breakpoint whose current ID, address, and ownership marker still match the active session. `rop.prove("cancel", true)` additionally performs the orphan-reclamation procedure in section 7. `export` is the only operation that writes proof records to disk.
 
 ## 4. Proof adapter boundary
 

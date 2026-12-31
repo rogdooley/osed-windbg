@@ -14,6 +14,17 @@ const SUPPORTED_ARGUMENT_COUNTS: Record<string, number> = {
   VirtualProtect: 4,
   VirtualAlloc: 4,
 };
+/** Accepts module-qualified and differently cased names for the supported APIs. */
+export function canonicalApi(api: string | undefined): string | undefined {
+  if (api === undefined) return undefined;
+  const symbol = api.slice(api.lastIndexOf("!") + 1).toLowerCase();
+  return Object.keys(SUPPORTED_ARGUMENT_COUNTS).find((name) => name.toLowerCase() === symbol) ?? api;
+}
+
+export function supportsPostcondition(api: string | undefined): boolean {
+  return api !== undefined && SUPPORTED_ARGUMENT_COUNTS[api] !== undefined;
+}
+
 const DWORD_LIMIT = BigInt(0x1_0000_0000);
 
 function uint32le(bytes: Uint8Array, offset = 0): bigint {
