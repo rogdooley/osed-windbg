@@ -2023,7 +2023,7 @@ function bindApi(): OsedApi {
       // mapping, PUSHAD/stdcall framing) is x86-specific. On x64 the fastcall
       // synthesizer sets RCX/RDX/R8/R9 directly — don't emit a misleading
       // 32-bit packing chain here.
-      const msg = "rop.setup (multi-register packing) is x86-only. On x64, use rop.generate — the fastcall synthesizer loads RCX/RDX/R8/R9 and the shadow space directly. For a single 64-bit register, use rop.construct.";
+      const msg = "rop.setup (multi-register packing) is x86-only. On x64, run rop.plan and then rop.synthesize, which loads RCX/RDX/R8/R9 and reserves the shadow space. For a single 64-bit register, use rop.construct.";
       const rows = [{ Error: msg }];
       renderRows("Register Setup", rows);
       setResult({ command: "rop.setup", args: {}, success: false, findings: [], warnings: [], errors: [msg] });

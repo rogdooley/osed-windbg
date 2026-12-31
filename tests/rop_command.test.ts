@@ -253,6 +253,30 @@ describe("rop_suggest command", () => {
     expect(logs.join("")).not.toMatch(/raw gadgets accepted, -\d+ rejected/);
   });
 
+  test("rop.setup on x64 points to the plan and synthesize path, not the x86-only generator", () => {
+    (globalThis as unknown as { host: unknown }).host = {
+      diagnostics: { debugLog: () => undefined },
+      currentProcess: { Is64Bit: true, Modules: [] },
+      memory: { readMemoryValues: () => { throw new Error("unavailable"); } },
+    };
+    initializeScript();
+    const api = (globalThis as unknown as {
+      osed: {
+        rop: { scan: (text: string) => unknown; setup: (targets: string) => unknown };
+        last_result: () => { success: boolean; errors: string[] };
+      };
+    }).osed;
+
+    api.rop.scan("0x140001000: pop rcx ; ret ;");
+    api.rop.setup("rcx=0x1000");
+
+    const result = api.last_result();
+    expect(result.success).toBe(false);
+    expect(result.errors[0]).toContain("x86-only");
+    expect(result.errors[0]).toContain("rop.synthesize");
+    expect(result.errors[0]).not.toContain("rop.generate");
+  });
+
   test("imported corpora remain inactive until the live target validates their mapping and bytes", () => {
     const { image, base, textStart } = makeImageWithTextSection();
     const gadgetAddress = textStart + BigInt(0x100);
