@@ -8984,7 +8984,8 @@ var osed_bundle = (() => {
           target,
           assertions: transitionAssertions(combined, pointerSize),
           provenance: provenance(descriptor, next.descriptor),
-          dynamic: true
+          dynamic: true,
+          apiEntry: true
         });
         position += 1;
         continue;
@@ -9560,6 +9561,15 @@ var osed_bundle = (() => {
     VirtualProtect: 4,
     VirtualAlloc: 4
   };
+  function canonicalApi(api) {
+    var _a;
+    if (api === void 0) return void 0;
+    const symbol = api.slice(api.lastIndexOf("!") + 1).toLowerCase();
+    return (_a = Object.keys(SUPPORTED_ARGUMENT_COUNTS).find((name) => name.toLowerCase() === symbol)) != null ? _a : api;
+  }
+  function supportsPostcondition(api) {
+    return api !== void 0 && SUPPORTED_ARGUMENT_COUNTS[api] !== void 0;
+  }
   var DWORD_LIMIT = BigInt(4294967296);
   function uint32le(bytes, offset = 0) {
     return BigInt(bytes[offset]) | BigInt(bytes[offset + 1]) << BigInt(8) | BigInt(bytes[offset + 2]) << BigInt(16) | BigInt(bytes[offset + 3]) << BigInt(24);
@@ -9713,7 +9723,7 @@ var osed_bundle = (() => {
       if (this.store.active()) throw new Error("A ROP proof session is already active.");
       const orphans = this.markerBreakpoints().filter((entry) => MARKER_V1.test(entry.marker));
       if (orphans.length > 0) {
-        throw new Error(`Found ${orphans.length} orphaned rop.prove breakpoint(s). Run rop.prove({action:"cancel", orphans:true}).`);
+        throw new Error(`Found ${orphans.length} orphaned rop.prove breakpoint(s). Run rop.prove("cancel", true).`);
       }
       const baselineFingerprint = captureProofFingerprint(fingerprintScope(input.plan), this.adapter);
       if (baselineFingerprint.architecture !== "x86" && baselineFingerprint.architecture !== "x64") {
@@ -9768,7 +9778,7 @@ var osed_bundle = (() => {
     observeAndAdvance() {
       var _a, _b;
       const session = this.store.active();
-      if (!session) throw new Error('No active proof session. Start one with rop.prove({mode:"guided"}).');
+      if (!session) throw new Error('No active proof session. Start one with rop.prove("guided").');
       if (session.state === "POSTCONDITION_ARMED") return this.observePostcondition(session);
       if (session.checkpointIndex >= session.plan.checkpoints.length) return this.complete(session);
       const currentFingerprint = captureProofFingerprint(fingerprintScope(session.plan), this.adapter);
@@ -9969,11 +9979,11 @@ var osed_bundle = (() => {
       this.machine = new ProofSessionMachine(dependencies.adapter, dependencies.store);
     }
     execute(options) {
-      var _a, _b, _c, _d, _e, _f;
+      var _a, _b, _c, _d, _e, _f, _g;
       try {
         if (options === void 0) {
           if (!this.dependencies.store.active()) {
-            return { success: false, error: 'No active proof session. Start one with rop.prove({mode:"guided"}).' };
+            return { success: false, error: 'No active proof session. Start one with rop.prove("guided").' };
           }
           return this.outcome(this.machine.observeAndAdvance());
         }
@@ -10012,16 +10022,28 @@ var osed_bundle = (() => {
         const inherited = this.dependencies.getDefaultInput();
         const chain = (_a = options.chain) != null ? _a : inherited == null ? void 0 : inherited.chain;
         if (chain === void 0) {
-          return { success: false, error: "No chain to prove. Run rop.generate first or pass {chain: ...}." };
+          return { success: false, error: 'No chain to prove. Run rop.generate first or pass one: rop.prove("guided", "<chain>").' };
         }
         const input = {
           chain,
           corpus: (_d = (_c = (_b = this.dependencies).getCorpus) == null ? void 0 : _c.call(_b)) != null ? _d : inherited == null ? void 0 : inherited.corpus,
-          api: (_e = options.api) != null ? _e : inherited == null ? void 0 : inherited.api
+          // A supplied chain is unrelated to the API of the last generated one.
+          api: canonicalApi((_e = options.api) != null ? _e : options.chain === void 0 ? inherited == null ? void 0 : inherited.api : void 0)
         };
         const plan = buildProofPlan(input, this.dependencies.adapter);
+        if (plan.checkpoints.length === 0) {
+          return { success: false, error: "No chain word matches a known gadget. Run rop.scan_live on the gadget module first." };
+        }
+        if (options.postcondition === true) {
+          if (!supportsPostcondition(input.api)) {
+            return { success: false, error: `The DEP check supports VirtualProtect and VirtualAlloc, not ${(_f = input.api) != null ? _f : "an unspecified API"}.` };
+          }
+          if (!plan.checkpoints[plan.checkpoints.length - 1].apiEntry) {
+            return { success: false, error: "The DEP check needs a chain that ends at the IAT dispatch (a load through the slot, then jmp to that register). Leave out the words after the dispatch gadget." };
+          }
+        }
         const session = this.machine.start({
-          mode: (_f = options.mode) != null ? _f : "guided",
+          mode: (_g = options.mode) != null ? _g : "guided",
           plan,
           postcondition: options.postcondition === true
         });
@@ -11545,15 +11567,17 @@ var osed_bundle = (() => {
     {
       name: "rop.prove",
       description: "Guided debugger-backed ROP proof. Predicts one checkpoint at a time, optionally owns one one-shot breakpoint, and never resumes execution. Reports gadget execution separately from the DEP objective.",
-      usage: "dx @$osed().rop.prove(modeOrAction?)",
+      usage: "dx @$osed().rop.prove(modeOrAction?, chain?, api?, checkDep?)",
       examples: [
         'dx @$osed().rop.prove("guided")',
+        'dx @$osed().rop.prove("guided", "10022D64 1005D060 10027F59 100371E9", "VirtualProtect", true)',
         'dx @$osed().rop.prove("observe")',
         "dx @$osed().rop.prove()",
         'dx @$osed().rop.prove("status")',
         'dx @$osed().rop.prove("cancel")',
-        'dx @$osed().rop.prove("export")'
+        'dx @$osed().rop.prove("export", "C:\\\\labs\\\\proof.json")'
       ],
+      details: 'Without a chain, uses the last rop.generate result. A chain is space-separated hex words. Run rop.scan_live on its module first: the Gadgets column shows how many words were recognized, and an unrecognized gadget is treated as data. checkDep supports VirtualProtect and VirtualAlloc, and needs a chain that ends at the IAT dispatch. Use ("cancel", true) to clear breakpoints left by an earlier session.',
       seeAlso: ["rop.generate", "rop.verify"]
     },
     {
@@ -11915,10 +11939,10 @@ var osed_bundle = (() => {
         value = true ? "1.0.4" : globalThis[key2];
         break;
       case "__OSED_BUILD_TIME__":
-        value = true ? "2026-12-31T03:21:18.799Z" : globalThis[key2];
+        value = true ? "2026-12-31T13:54:40.489Z" : globalThis[key2];
         break;
       case "__OSED_GIT_COMMIT__":
-        value = true ? "68659653c92e" : globalThis[key2];
+        value = true ? "dc34aa5265c7" : globalThis[key2];
         break;
     }
     return typeof value === "string" && value.length > 0 ? value : fallback;
@@ -18594,25 +18618,64 @@ var osed_bundle = (() => {
   }
 
   // src/commands/rop_prove.ts
+  var USAGE = 'rop.prove("guided"|"observe", chain?, api?, checkDep?)';
+  function optionalString(value, name) {
+    if (value === void 0 || value === null || value === "") return void 0;
+    if (typeof value !== "string") throw new Error(`${name} must be a string. Usage: ${USAGE}`);
+    return value.trim() || void 0;
+  }
+  function optionalFlag(value, name) {
+    if (value === void 0 || value === null || value === "") return false;
+    const text = String(value).toLowerCase();
+    if (text === "true" || text === "1") return true;
+    if (text === "false" || text === "0") return false;
+    throw new Error(`${name} must be true or false.`);
+  }
+  function chainWords(value) {
+    const text = optionalString(value, "chain");
+    if (text === void 0) return void 0;
+    const words2 = text.split(/\s+/).map((word) => word.replace(/`/g, ""));
+    const invalid = words2.find((word) => !/^(0x)?[0-9a-f]{1,16}$/i.test(word));
+    if (invalid !== void 0) throw new Error(`Chain word "${invalid}" is not a hex value. Separate words with spaces.`);
+    return words2.join(" ");
+  }
   function commandOptions(args) {
     if (args.length === 0) return void 0;
     if (isPlainObject(args[0])) return args[0];
-    if (typeof args[0] === "string") {
-      return {
-        [/^(status|cancel|history|export)$/i.test(args[0]) ? "action" : "mode"]: args[0],
-        orphans: args[1],
-        path: args[2]
-      };
+    const first = typeof args[0] === "string" ? args[0].trim().toLowerCase() : void 0;
+    switch (first) {
+      case "status":
+      case "history":
+        return { action: first };
+      case "cancel":
+        return { action: first, orphans: optionalFlag(args[1], "orphans") };
+      case "export":
+        return { action: first, path: optionalString(typeof args[1] === "string" && args[1] ? args[1] : args[2], "path") };
+      case "guided":
+      case "observe":
+        return {
+          mode: first,
+          chain: chainWords(args[1]),
+          api: optionalString(args[2], "api"),
+          postcondition: optionalFlag(args[3], "checkDep")
+        };
+      default:
+        throw new Error(`Unknown mode or action "${String(args[0])}". Usage: ${USAGE}`);
     }
-    return {};
   }
   function createRopProveCommand(dependencies) {
     const controller = new ProofController(dependencies);
     return (...args) => {
       var _a;
       if (args.length === 1 && args[0] === "help") return dependencies.help("rop.prove");
-      const options = commandOptions(args);
-      const outcome = controller.execute(options);
+      let options;
+      let outcome;
+      try {
+        options = commandOptions(args);
+        outcome = controller.execute(options);
+      } catch (error2) {
+        outcome = { success: false, error: error2 instanceof Error ? error2.message : String(error2) };
+      }
       const rows = [];
       if (outcome.error) {
         rows.push({ Error: outcome.error });
@@ -18635,6 +18698,7 @@ var osed_bundle = (() => {
           Execution: session.executionStatus,
           Objective: session.objectiveStatus,
           Checkpoint: `${session.checkpointIndex}/${session.plan.checkpoints.length}`,
+          Gadgets: `${session.plan.steps.filter((step) => step.kind === "gadget").length} of ${session.plan.steps.length} words`,
           Next: session.ownedBreakpoint ? `0x${session.ownedBreakpoint.address.toString(16).toUpperCase().padStart(8, "0")}` : "none",
           Reason: session.objectiveReason
         });
@@ -18648,7 +18712,7 @@ var osed_bundle = (() => {
         args: __spreadValues({}, options),
         success: outcome.success,
         findings: [outcome],
-        warnings: ((_a = outcome.session) == null ? void 0 : _a.executionStatus) === "UNVERIFIED" ? ["Execution remains UNVERIFIED."] : [],
+        warnings: ((_a = outcome.session) == null ? void 0 : _a.executionStatus) === "UNVERIFIED" ? ["Execution remains UNVERIFIED.", ...outcome.session.plan.incompleteReasons] : [],
         errors
       });
       return toDxResult("ROP Proof", rows);
