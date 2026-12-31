@@ -63,24 +63,6 @@ export function createRopGenerateCommand(dependencies: RopGenerateDependencies):
 
     const DEP_BYPASS_APIS = ["VirtualProtect", "VirtualAlloc", "WriteProcessMemory", "VirtualProtectEx", "VirtualAllocEx"];
 
-    // IAT slot discovery helper — returns slot address or undefined.
-    // sc.iat_find returns a DxResult directly (not through setResult/lastResult),
-    // so we read the Slot field from the returned DxResult's rows.
-    const discoverIatSlot = (apiName: string): number | undefined => {
-      const iatName = API_IAT_NAMES[apiName];
-      if (!iatName) return undefined;
-      try {
-        const dxResult = dependencies.findIat(iatName) as { rows?: { length: number; [i: number]: Record<string, string> } } | undefined;
-        if (dxResult?.rows && dxResult.rows.length > 0) {
-          const firstRow = dxResult.rows[0];
-          const slotStr = String((firstRow as Record<string, string>).Slot ?? "");
-          const match = /0x([0-9a-fA-F]+)/i.exec(slotStr);
-          if (match) return parseInt(match[1], 16) >>> 0;
-        }
-      } catch { /* not available */ }
-      return undefined;
-    };
-
     // Badchar check on a DWORD
     const isDwordBadcharFree = (value: number, bad: number[]): boolean => {
       if (bad.length === 0) return true;
@@ -91,6 +73,58 @@ export function createRopGenerateCommand(dependencies: RopGenerateDependencies):
     };
 
     const badchars = dependencies.parseBadcharsOption(options.badchars);
+    const preferredModule = typeof options.module === "string" ? options.module.trim().toLowerCase() : undefined;
+    // Built once: an IAT slot rides in the payload as a `pop`-operand data word,
+    // so it must sit at an address that does not relocate under ASLR, or the
+    // deref reads garbage on the next launch.
+    const isStableAddr = dependencies.buildStableAddressPredicate();
+
+    // IAT slot discovery helper — returns the best usable slot, or undefined.
+    // sc.iat_find returns a DxResult directly (not through setResult/lastResult),
+    // so we read each row's Slot/Owner from the returned DxResult's rows.
+    //
+    // The table can list the same API in many modules. Row 0 is not special, and
+    // on a target where most DLLs relocate it is often an unstable slot. Rank the
+    // rows: a slot must be at a stable (non-relocating) address and badchar-free
+    // to be usable at all, and a slot owned by the module the user is building
+    // against is preferred. Fall back to row 0 only when nothing scores, so the
+    // caller still gets the old behaviour (plus a warning) rather than nothing.
+    const discoverIatSlot = (apiName: string): { slot?: number; stable: boolean; clean: boolean; owner?: string } | undefined => {
+      const iatName = API_IAT_NAMES[apiName];
+      if (!iatName) return undefined;
+      try {
+        const dxResult = dependencies.findIat(iatName) as { rows?: { length: number; [i: number]: Record<string, string> } } | undefined;
+        if (!dxResult?.rows || dxResult.rows.length === 0) return undefined;
+
+        type SlotRow = { slot: number; stable: boolean; clean: boolean; owner?: string; index: number };
+        const parsed: SlotRow[] = [];
+        for (let i = 0; i < dxResult.rows.length; i++) {
+          const row = dxResult.rows[i] as Record<string, string>;
+          const match = /0x([0-9a-fA-F]+)/i.exec(String(row.Slot ?? ""));
+          if (!match) continue;
+          const slot = parseInt(match[1], 16) >>> 0;
+          const owner = typeof row.Owner === "string" ? row.Owner : undefined;
+          parsed.push({
+            slot,
+            stable: isStableAddr(BigInt(slot)),
+            clean: isDwordBadcharFree(slot, badchars),
+            owner,
+            index: i,
+          });
+        }
+        if (parsed.length === 0) return undefined;
+
+        const ownerMatches = (owner?: string): boolean =>
+          preferredModule !== undefined && owner !== undefined && owner.toLowerCase().includes(preferredModule);
+        const score = (r: SlotRow): number =>
+          (r.stable ? 4 : 0) + (r.clean ? 2 : 0) + (ownerMatches(r.owner) ? 1 : 0);
+        parsed.sort((a, b) => score(b) - score(a) || a.index - b.index);
+
+        const best = parsed[0];
+        return { slot: best.slot, stable: best.stable, clean: best.clean, owner: best.owner };
+      } catch { /* not available */ }
+      return undefined;
+    };
     const isAutoApi = String(options.api ?? "").toLowerCase() === "auto";
 
     // ── API auto-selection ───────────────────────────────────────────────
@@ -101,8 +135,8 @@ export function createRopGenerateCommand(dependencies: RopGenerateDependencies):
       out.info("Evaluating DEP bypass candidates...");
 
       const candidates = rankApiCandidates(DEP_BYPASS_APIS, (apiName) => {
-        const slot = discoverIatSlot(apiName);
-        return { slot, slotClean: slot !== undefined ? isDwordBadcharFree(slot, badchars) : false };
+        const found = discoverIatSlot(apiName);
+        return { slot: found?.slot, slotClean: found?.clean ?? false };
       });
 
       // Report all candidates
@@ -149,9 +183,21 @@ export function createRopGenerateCommand(dependencies: RopGenerateDependencies):
       iatSlotAddr = Number(options.iatSlot) >>> 0;
       out.info(`IAT slot: ${hex32(iatSlotAddr)} (user-supplied)`);
     } else {
-      iatSlotAddr = discoverIatSlot(strategyName);
-      if (iatSlotAddr !== undefined) {
-        out.info(`IAT slot: ${hex32(iatSlotAddr)} (auto-discovered for ${strategyName})`);
+      const found = discoverIatSlot(strategyName);
+      iatSlotAddr = found?.slot;
+      if (found?.slot !== undefined) {
+        const ownerNote = found.owner ? `, owner ${found.owner}` : "";
+        out.info(`IAT slot: ${hex32(found.slot)} (auto-discovered for ${strategyName}${ownerNote})`);
+        if (!found.stable) {
+          const warning = `Auto-discovered IAT slot ${hex32(found.slot)} is in a module that relocates under ASLR; its address will change between runs. Pass a slot in a non-relocating module via iatSlot, or run sc.iat_find("${strategyName}") to choose one.`;
+          allWarnings.push(warning);
+          out.warn(warning);
+        }
+        if (!found.clean) {
+          const warning = `Auto-discovered IAT slot ${hex32(found.slot)} contains a bad character; it cannot be written as a chain operand. Pass a clean slot via iatSlot, or run sc.iat_find("${strategyName}").`;
+          allWarnings.push(warning);
+          out.warn(warning);
+        }
       } else {
         allWarnings.push(`Could not auto-discover IAT slot for ${strategyName}. Pass iatSlot manually, or run: dx @$osed().sc.iat_find("${strategyName}")`);
         out.warn(`IAT slot not found — use iatSlot parameter or run sc.iat_find("${strategyName}")`);
