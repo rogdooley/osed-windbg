@@ -9379,6 +9379,9 @@ var osed_bundle = (() => {
       this.state[7] = this.state[7] + h >>> 0;
     }
   };
+  function sha256(bytes) {
+    return new Sha256().update(bytes).digestHex();
+  }
   function captureProofFingerprint(scope, adapter) {
     const captured = adapter.getFingerprint(scope);
     if (captured.ok) return captured.value;
@@ -9406,9 +9409,11 @@ var osed_bundle = (() => {
     return baseline.slice(1).every((byte, index) => byte === current[index + 1]);
   }
   function compareProofFingerprint(baseline, current, options = {}) {
-    if (!baseline.complete || !current.complete || !baseline.targetSha256 || !current.targetSha256) {
+    const fileHashes = Boolean(baseline.targetSha256 && current.targetSha256);
+    const headerHashes = Boolean(baseline.targetHeaderSha256 && current.targetHeaderSha256);
+    if (!baseline.complete || !current.complete || !fileHashes && !headerHashes) {
       const reasons2 = [...baseline.incompleteReasons, ...current.incompleteReasons];
-      if (!baseline.targetSha256 || !current.targetSha256) reasons2.push("target SHA-256 is incomplete");
+      if (!fileHashes && !headerHashes) reasons2.push("target SHA-256 is incomplete");
       return { status: "INCOMPLETE", reasons: [...new Set(reasons2)] };
     }
     const reasons = [];
@@ -9418,7 +9423,8 @@ var osed_bundle = (() => {
       reasons.push("target architecture changed");
     }
     if (baseline.targetPath !== current.targetPath) reasons.push("target path changed");
-    if (baseline.targetSha256 !== current.targetSha256) reasons.push("target SHA-256 changed");
+    if (fileHashes && baseline.targetSha256 !== current.targetSha256) reasons.push("target SHA-256 changed");
+    if (headerHashes && baseline.targetHeaderSha256 !== current.targetHeaderSha256) reasons.push("target loaded headers changed");
     for (const expected of baseline.modules) {
       const observed = current.modules.find((module) => module.name === expected.name && module.path === expected.path);
       if (!observed) {
@@ -9472,6 +9478,7 @@ var osed_bundle = (() => {
       objectiveReason: session.objectiveReason,
       targetPath: session.baselineFingerprint.targetPath,
       targetSha256: session.baselineFingerprint.targetSha256,
+      targetHeaderSha256: session.baselineFingerprint.targetHeaderSha256,
       observations: session.observations.map((observation2) => ({
         checkpointId: observation2.checkpointId,
         timestamp: observation2.timestamp,
@@ -9491,7 +9498,7 @@ var osed_bundle = (() => {
     };
   }
   function renderProofMarkdown(record) {
-    var _a, _b, _c;
+    var _a, _b, _c, _d;
     const lines = [
       `# ROP proof ${record.sessionId}`,
       "",
@@ -9499,7 +9506,8 @@ var osed_bundle = (() => {
       `- Objective status: **${record.objectiveStatus}** \u2014 ${record.objectiveReason}`,
       `- Session state: ${record.state}`,
       `- Target: ${record.targetPath || "unavailable"}`,
-      `- SHA-256: ${(_a = record.targetSha256) != null ? _a : "unavailable"}`,
+      `- File SHA-256: ${(_a = record.targetSha256) != null ? _a : "unavailable"}`,
+      `- Loaded header SHA-256: ${(_b = record.targetHeaderSha256) != null ? _b : "unavailable"}`,
       "",
       "## Checkpoints",
       ""
@@ -9507,7 +9515,7 @@ var osed_bundle = (() => {
     for (const observation2 of record.observations) {
       lines.push(`### Checkpoint ${observation2.checkpointId}: ${observation2.outcome}`, "", observation2.reason, "");
       for (const assertion of observation2.assertions) {
-        const values = assertion.expectedValue === void 0 && assertion.observedValue === void 0 ? "" : ` (expected ${(_b = assertion.expectedValue) != null ? _b : "unavailable"}, observed ${(_c = assertion.observedValue) != null ? _c : "unavailable"})`;
+        const values = assertion.expectedValue === void 0 && assertion.observedValue === void 0 ? "" : ` (expected ${(_c = assertion.expectedValue) != null ? _c : "unavailable"}, observed ${(_d = assertion.observedValue) != null ? _d : "unavailable"})`;
         lines.push(`- ${assertion.subject}: **${assertion.status}**${values} \u2014 ${assertion.reason}`);
       }
       lines.push("");
@@ -10149,6 +10157,14 @@ var osed_bundle = (() => {
       return void 0;
     }
   }
+  function hashLoadedHeaders(base) {
+    try {
+      const headers = readMemory(base, 4096);
+      return headers.length === 4096 && headers[0] === 77 && headers[1] === 90 ? sha256(headers) : void 0;
+    } catch (e) {
+      return void 0;
+    }
+  }
   var WinDbgProofAdapter = class {
     readRegisters() {
       var _a, _b, _c, _d;
@@ -10244,8 +10260,9 @@ var osed_bundle = (() => {
         const modules = allModules.filter((module) => module === target || selectedNames.has(module.name.toLowerCase()));
         const incompleteReasons = [];
         const targetSha256 = (target == null ? void 0 : target.path) ? hashFile(target.path) : void 0;
+        const targetHeaderSha256 = target ? hashLoadedHeaders(target.base) : void 0;
         if (!target) incompleteReasons.push("target executable identity is unavailable");
-        if (!targetSha256) incompleteReasons.push("target executable could not be read for SHA-256");
+        if (!targetSha256 && !targetHeaderSha256) incompleteReasons.push("neither the target executable nor its loaded headers could be read");
         const gadgets = scope.gadgetAddresses.flatMap((address) => {
           var _a2;
           const module = allModules.find((entry) => address >= entry.base && address < entry.base + entry.size);
@@ -10272,6 +10289,7 @@ var osed_bundle = (() => {
           pointerSize: is64 ? 8 : 4,
           targetPath: (_h = (_g = target == null ? void 0 : target.path) != null ? _g : scope.targetPath) != null ? _h : "",
           targetSha256,
+          targetHeaderSha256,
           complete: incompleteReasons.length === 0,
           incompleteReasons,
           modules,
@@ -11948,10 +11966,10 @@ var osed_bundle = (() => {
         value = true ? "1.0.4" : globalThis[key2];
         break;
       case "__OSED_BUILD_TIME__":
-        value = true ? "2026-12-31T16:13:17.892Z" : globalThis[key2];
+        value = true ? "2026-12-31T16:21:00.127Z" : globalThis[key2];
         break;
       case "__OSED_GIT_COMMIT__":
-        value = true ? "423c7a06720c" : globalThis[key2];
+        value = true ? "1f636d4cbe94" : globalThis[key2];
         break;
     }
     return typeof value === "string" && value.length > 0 ? value : fallback;
