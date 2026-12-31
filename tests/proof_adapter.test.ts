@@ -112,3 +112,31 @@ describe("WinDbg bl parsing", () => {
     });
   });
 });
+
+describe("WinDbg target identity", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  // As seen live: the module object has a full path in Name and no Path, and the file cannot be opened.
+  function identity(readable: boolean) {
+    vi.stubGlobal("host", {
+      currentProcess: { Id: 4, Modules: [{ Name: "C:\\labs\\wpm06_service.exe", BaseAddress: 0x400000 }] },
+      currentThread: { Id: 8 },
+      namespace: { Debugger: { Utility: { FileSystem: { OpenFile: () => { throw new Error("Unable to create file"); } } } } },
+      memory: { readMemoryValues: (_address: unknown, length: number) => {
+        if (!readable) throw new Error("unreadable");
+        return Array.from({ length }, (_unused, index) => [0x4d, 0x5a][index] ?? 0);
+      } },
+    });
+    return new WinDbgProofAdapter().getFingerprint({ moduleNames: [], gadgetAddresses: [], protectionAddresses: [] });
+  }
+
+  test("uses the loaded headers without claiming a file hash", () => {
+    expect(identity(true)).toMatchObject({ ok: true, value: {
+      complete: true, targetSha256: undefined, targetHeaderSha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+    } });
+  });
+
+  test("stays incomplete when neither source is readable", () => {
+    expect(identity(false)).toMatchObject({ ok: true, value: { complete: false } });
+  });
+});

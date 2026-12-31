@@ -25,6 +25,7 @@ export function serializeProofRecord(session: ProofSession): ProofRecordV1 {
     objectiveReason: session.objectiveReason,
     targetPath: session.baselineFingerprint.targetPath,
     targetSha256: session.baselineFingerprint.targetSha256,
+    targetHeaderSha256: session.baselineFingerprint.targetHeaderSha256,
     observations: session.observations.map((observation) => ({
       checkpointId: observation.checkpointId,
       timestamp: observation.timestamp,
@@ -52,7 +53,8 @@ export function renderProofMarkdown(record: ProofRecordV1): string {
     `- Objective status: **${record.objectiveStatus}** — ${record.objectiveReason}`,
     `- Session state: ${record.state}`,
     `- Target: ${record.targetPath || "unavailable"}`,
-    `- SHA-256: ${record.targetSha256 ?? "unavailable"}`,
+    `- File SHA-256: ${record.targetSha256 ?? "unavailable"}`,
+    `- Loaded header SHA-256: ${record.targetHeaderSha256 ?? "unavailable"}`,
     "",
     "## Checkpoints",
     "",

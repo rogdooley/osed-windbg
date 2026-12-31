@@ -153,9 +153,11 @@ export function compareProofFingerprint(
   current: TargetFingerprint,
   options: { ownedBreakpoint?: OwnedBreakpoint } = {},
 ): FingerprintComparison {
-  if (!baseline.complete || !current.complete || !baseline.targetSha256 || !current.targetSha256) {
+  const fileHashes = Boolean(baseline.targetSha256 && current.targetSha256);
+  const headerHashes = Boolean(baseline.targetHeaderSha256 && current.targetHeaderSha256);
+  if (!baseline.complete || !current.complete || (!fileHashes && !headerHashes)) {
     const reasons = [...baseline.incompleteReasons, ...current.incompleteReasons];
-    if (!baseline.targetSha256 || !current.targetSha256) reasons.push("target SHA-256 is incomplete");
+    if (!fileHashes && !headerHashes) reasons.push("target SHA-256 is incomplete");
     return { status: "INCOMPLETE", reasons: [...new Set(reasons)] };
   }
 
@@ -166,7 +168,8 @@ export function compareProofFingerprint(
     reasons.push("target architecture changed");
   }
   if (baseline.targetPath !== current.targetPath) reasons.push("target path changed");
-  if (baseline.targetSha256 !== current.targetSha256) reasons.push("target SHA-256 changed");
+  if (fileHashes && baseline.targetSha256 !== current.targetSha256) reasons.push("target SHA-256 changed");
+  if (headerHashes && baseline.targetHeaderSha256 !== current.targetHeaderSha256) reasons.push("target loaded headers changed");
 
   for (const expected of baseline.modules) {
     const observed = current.modules.find((module) => module.name === expected.name && module.path === expected.path);

@@ -19,8 +19,13 @@ first appeared or materially changed; they are not package release dates.
   "Disable Clear" link text before the address. A first live x86 run stopped at
   checkpoint 1/5 with the breakpoint set but reported as not armed.
 - The Reason column now says why a proof stopped or stayed UNVERIFIED.
-- The breakpoint fix is tested against sample `bl` text only; the live x86 and
-  x64 gates have not passed yet.
+- When the target file cannot be opened, `rop.prove` now identifies the target
+  by a hash of its loaded PE headers, so a proof can still reach VERIFIED. This
+  replaces the rule that an unreadable file always meant UNVERIFIED. Exports
+  list the file and header hashes separately.
+- Live x86 check on the WPM-06 lab: five gadgets followed with every prediction
+  matching, ending UNVERIFIED only because of the unreadable file. The header
+  fallback, IAT dispatch, DEP check, and x64 have not been run live.
 
 ### 2026-12-25 - x64 semantic ROP synthesis
 

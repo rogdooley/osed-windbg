@@ -1,7 +1,7 @@
 import { memoryRegion } from "../../analysis/memory";
 import { decodeProtectValue, executeDebuggerCommand, readMemory } from "../../core/memory";
 import type { ProofDebuggerAdapter } from "./adapter";
-import { Sha256 } from "./fingerprint";
+import { Sha256, sha256 } from "./fingerprint";
 import { getPointerSize } from "../../core/memory";
 import type {
   AdapterResult,
@@ -113,6 +113,16 @@ function hashFile(path: string): string | undefined {
   }
 }
 
+/** The header page is mapped read-only and identifies the build (timestamp, sizes, section table). */
+function hashLoadedHeaders(base: bigint): string | undefined {
+  try {
+    const headers = readMemory(base, 0x1000);
+    return headers.length === 0x1000 && headers[0] === 0x4d && headers[1] === 0x5a ? sha256(headers) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export class WinDbgProofAdapter implements ProofDebuggerAdapter {
   readRegisters(): ProofRegisterSnapshot {
     const pointerSize = getPointerSize();
@@ -205,8 +215,10 @@ export class WinDbgProofAdapter implements ProofDebuggerAdapter {
       const modules = allModules.filter((module) => module === target || selectedNames.has(module.name.toLowerCase()));
       const incompleteReasons: string[] = [];
       const targetSha256 = target?.path ? hashFile(target.path) : undefined;
+      // WinDbg may be unable to open the file of a running target; the loaded headers still identify it.
+      const targetHeaderSha256 = target ? hashLoadedHeaders(target.base) : undefined;
       if (!target) incompleteReasons.push("target executable identity is unavailable");
-      if (!targetSha256) incompleteReasons.push("target executable could not be read for SHA-256");
+      if (!targetSha256 && !targetHeaderSha256) incompleteReasons.push("neither the target executable nor its loaded headers could be read");
       const gadgets = scope.gadgetAddresses.flatMap((address) => {
         const module = allModules.find((entry) => address >= entry.base && address < entry.base + entry.size);
         const read = this.readMemory(address, 16);
@@ -226,6 +238,7 @@ export class WinDbgProofAdapter implements ProofDebuggerAdapter {
         pointerSize: is64 ? 8 : 4,
         targetPath: target?.path ?? scope.targetPath ?? "",
         targetSha256,
+        targetHeaderSha256,
         complete: incompleteReasons.length === 0,
         incompleteReasons,
         modules,

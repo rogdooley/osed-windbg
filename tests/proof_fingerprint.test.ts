@@ -105,4 +105,11 @@ describe("proof fingerprinting", () => {
       ownedBreakpoint: { id: 7, address: 0x10001000n, enabled: true, oneShot: true, marker: "osed-proof:v1:s:n:1" },
     }).status).toBe("STALE_TARGET");
   });
+
+  test("loaded headers identify the target when the file is unreadable", () => {
+    const loaded = (hash: string) => fingerprint({ targetSha256: undefined, targetHeaderSha256: hash.repeat(64) });
+    expect(compareProofFingerprint(loaded("a"), loaded("a")).status).toBe("CURRENT");
+    expect(compareProofFingerprint(loaded("a"), loaded("b"))).toMatchObject({ status: "STALE_TARGET", reasons: ["target loaded headers changed"] });
+    expect(compareProofFingerprint(loaded("a"), fingerprint()).status).toBe("INCOMPLETE");
+  });
 });

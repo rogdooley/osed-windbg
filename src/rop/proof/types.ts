@@ -113,6 +113,8 @@ export interface TargetFingerprint {
   pointerSize: 4 | 8;
   targetPath: string;
   targetSha256?: string;
+  /** SHA-256 of the target's PE headers as loaded in memory; never a substitute label for the file hash. */
+  targetHeaderSha256?: string;
   complete: boolean;
   incompleteReasons: string[];
   modules: FingerprintModule[];
@@ -274,6 +276,8 @@ export interface ProofRecordV1 {
   objectiveReason: string;
   targetPath: string;
   targetSha256?: string;
+  /** SHA-256 of the target's PE headers as loaded in memory; never a substitute label for the file hash. */
+  targetHeaderSha256?: string;
   observations: Array<{
     checkpointId: number;
     timestamp: string;

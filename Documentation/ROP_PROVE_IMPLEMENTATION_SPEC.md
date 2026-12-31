@@ -189,13 +189,13 @@ The initial fingerprint records:
 
 - process and thread identity;
 - x86 architecture and four-byte pointer size;
-- target executable name, canonical path, and on-disk SHA-256;
+- target executable name, canonical path, on-disk SHA-256 when readable, and SHA-256 of the loaded PE header page;
 - target and chain-relevant modules: name, path, base, preferred base, image size, PE timestamp, and checksum when available;
 - chain hash and semantic schema/corpus provenance;
 - each gadget's module, RVA, live bytes, and decoded instructions;
 - the IAT slot, resolved API target, stack/pivot destinations, and declared payload regions with current protections.
 
-The target SHA-256 shall be computed by streaming the on-disk file through the WinDbg host filesystem and a deterministic SHA-256 implementation covered by standard test vectors. Failure to read or hash the file does not abort diagnostic use, but marks the fingerprint incomplete and caps the session at `UNVERIFIED`. This coupling is intentional for version 1: remote debugging, deleted images, device paths, inaccessible shares, or other targets without a readable local image may produce matching checkpoint observations but cannot reach `VERIFIED`. That result is a designed identity limitation, not a comparator failure.
+The target SHA-256 shall be computed by streaming the on-disk file through the WinDbg host filesystem and a deterministic SHA-256 implementation covered by standard test vectors. WinDbg may be unable to open the file of a running target, so the first 0x1000 bytes of the loaded image (its PE headers) are hashed as well. Either hash identifies the target for the session, and any hash available at both stops must match. The two are recorded under separate names: the header hash does not establish the contents of the file on disk. If neither can be read, diagnostic use continues but the fingerprint is incomplete and the session is capped at `UNVERIFIED`.
 
 Before each checkpoint comparison and each arm operation, a quick fingerprint revalidates process/thread identity, architecture, relevant module bases, gadget bytes, dynamic target bytes where applicable, and requested protections. The full target file hash is repeated before either outcome can become `VERIFIED`. Live gadget bytes are sampled before installing a software breakpoint so the extension's own `INT 3` cannot create a false stale result.
 
