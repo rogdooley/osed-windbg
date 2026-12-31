@@ -15,7 +15,12 @@ first appeared or materially changed; they are not package release dates.
 - Added a Gadgets column, and errors for mistyped words, chains with no known
   gadgets, and chains the DEP check cannot follow. `rop.prove("export", path)`
   now accepts the path as its second argument.
-- Tested by replay only; the live x86 and x64 gates have not been run.
+- Fixed `rop.prove` failing to recognize its own breakpoint when `bl` prints
+  "Disable Clear" link text before the address. A first live x86 run stopped at
+  checkpoint 1/5 with the breakpoint set but reported as not armed.
+- The Reason column now says why a proof stopped or stayed UNVERIFIED.
+- The breakpoint fix is tested against sample `bl` text only; the live x86 and
+  x64 gates have not passed yet.
 
 ### 2026-12-25 - x64 semantic ROP synthesis
 

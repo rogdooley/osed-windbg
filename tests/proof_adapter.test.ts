@@ -1,6 +1,7 @@
-import { describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import fixture from "./fixtures/proof/linear-good.json";
 import { ReplayProofAdapter, type ReplayFixture } from "./helpers/replay_proof_adapter";
+import { parseBreakpointList, WinDbgProofAdapter } from "../src/rop/proof/windbg_adapter";
 import { PROOF_RECORD_SCHEMA_VERSION, type ProofDebuggerAdapter } from "../src/rop/proof";
 
 function useAdapter(adapter: ProofDebuggerAdapter): ProofDebuggerAdapter {
@@ -63,5 +64,51 @@ describe("ProofDebuggerAdapter replay contract", () => {
 
     expect(adapter.deleteOwned(created.value)).toMatchObject({ status: "identity-mismatch" });
     expect(adapter.actions.map((action) => action.kind)).toEqual(["set"]);
+  });
+});
+
+describe("WinDbg bl parsing", () => {
+  const marker = "osed-proof:v1:proof-mybrduzu-1:mybrduzu-1:1";
+  const user = "     0 e Disable Clear  676713c4     0001 (0001)  0:**** ledgercodec!ledgercodec_completion_status+0x254";
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  test.each([
+    ["link text", [user, `     1 e Disable Clear  67671230     0001 (0001)  0:**** ledgercodec!x+0xc0 ".echo ${marker}"`]],
+    ["classic", [` 1 e 67671230     0001 (0001)  0:**** ledgercodec!x+0xc0 ".echo ${marker}"`]],
+    ["one-shot flag", [` 1 e /1 67671230     0001 (0001)  0:**** ledgercodec!x+0xc0 ".echo ${marker}"`]],
+    ["command on its own line", [user, "     1 e Disable Clear  67671230     0001 (0001)  0:**** ledgercodec!x+0xc0", `          ".echo ${marker}"`]],
+  ])("finds the proof breakpoint: %s", (_name, lines) => {
+    expect(parseBreakpointList(lines)).toMatchObject([{ id: 1, address: 0x67671230n, enabled: true, oneShot: true, marker }]);
+  });
+
+  test("reads x64 addresses and disabled state", () => {
+    expect(parseBreakpointList([`     2 d Enable Clear  00007ff6\`12341230     0001 (0001)  0:**** a!b ".echo ${marker}"`]))
+      .toMatchObject([{ id: 2, address: 0x7ff612341230n, enabled: false }]);
+  });
+
+  function stubDebugger(bl: string[]): string[] {
+    const commands: string[] = [];
+    vi.stubGlobal("host", { namespace: { Debugger: { Utility: { Control: {
+      ExecuteCommand: (text: string) => { commands.push(text); return text === "bl" ? bl : []; },
+    } } } } });
+    return commands;
+  }
+
+  test("arms and deletes through link-text bl output", () => {
+    const commands = stubDebugger([user, `     1 e Disable Clear  67671230     0001 (0001)  0:**** x!y ".echo ${marker}"`]);
+    const adapter = new WinDbgProofAdapter();
+    const armed = adapter.setOneShot(0x67671230n, marker);
+    expect(armed).toMatchObject({ ok: true, value: { id: 1 } });
+    if (armed.ok) expect(adapter.deleteOwned(armed.value).status).toBe("deleted");
+    expect(commands).toContain("bc 1");
+    expect(commands).not.toContain("bc 0");
+  });
+
+  test("an unrecognized list is quoted in the failure", () => {
+    stubDebugger(["something new"]);
+    expect(new WinDbgProofAdapter().setOneShot(0x67671230n, marker)).toMatchObject({
+      ok: false, error: { code: "breakpoint-unconfirmed", message: expect.stringContaining("something new") },
+    });
   });
 });

@@ -27,7 +27,7 @@ Record the executable SHA-256, module base, gadget addresses, IAT slot, and `!vp
 
 1. Generate or supply a chain containing the exported dereference and dispatch sequence.
 2. Start through `dx @$osed().rop.prove("guided", "<pop> <slot> <deref> <jmp>")`, or `dx @$osed().rop.prove("guided")` for the last `rop.generate` result. Confirm the Gadgets column counts every gadget in the chain (3 of 4 words here).
-3. Confirm exactly one proof-marked one-shot breakpoint appears in `bl`.
+3. Confirm State is `ARMED` and Next shows an address, and that exactly one proof-marked one-shot breakpoint appears in `bl`. If State is `UNVERIFIED`, do not continue; the Reason column says why.
 4. Issue `g` yourself. After each stop run bare `dx @$osed().rop.prove()`.
 5. At the dereference boundary, record EAX as the slot address, `dd eax L1` as the little-endian API target, and the next proof breakpoint. It must be at the slot contents, not the slot address or adjacent `jmp eax` gadget.
 6. Confirm each checkpoint lists the EIP and absolute ESP assertions it evaluated. Introduce a controlled wrong stack transition once and confirm the first divergence halts without arming another checkpoint.

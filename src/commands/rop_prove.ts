@@ -1,6 +1,7 @@
 import { isPlainObject } from "./invocation";
 import type { CommandResult } from "../core/registry";
 import { toDxResult, type DxResult } from "../core/dx_result";
+import type { ProofSession } from "../rop/proof/types";
 import { ProofController, type ProofCommandOptions, type ProofCommandOutcome, type ProofControllerDependencies } from "../rop/proof/controller";
 
 export interface RopProveCommandDependencies extends ProofControllerDependencies {
@@ -62,6 +63,28 @@ function commandOptions(args: unknown[]): ProofCommandOptions | undefined {
   }
 }
 
+/** Why execution stopped short of VERIFIED, so a dead session is not mistaken for a running one. */
+export function executionProblem(session: ProofSession): string | undefined {
+  if (session.state === "UNVERIFIED" || session.state === "STALE_TARGET") {
+    const detail = session.events[session.events.length - 1]?.detail;
+    const reason = detail?.reason ?? (Array.isArray(detail?.reasons) ? detail.reasons.join("; ") : detail?.status);
+    return `Proof stopped, do not continue with g: ${String(reason ?? "unknown reason")}`;
+  }
+  const last = session.observations[session.observations.length - 1];
+  if (session.state === "FAILED" || last?.outcome === "UNEXPECTED_STOP") return last?.reason;
+  if (session.state === "EXECUTION_COMPLETE" && session.executionStatus === "UNVERIFIED") {
+    const reasons = [
+      ...session.baselineFingerprint.incompleteReasons,
+      ...session.plan.incompleteReasons,
+      ...session.observations.flatMap((entry) => entry.assertions
+        .filter((assertion) => assertion.status === "UNVERIFIED")
+        .map((assertion) => `${assertion.subject} at checkpoint ${entry.checkpointId}: ${assertion.reason}`)),
+    ];
+    return reasons.length > 0 ? reasons.join("; ") : undefined;
+  }
+  return undefined;
+}
+
 /** One command instance per API binding keeps checkpoint snapshots across calls. */
 export function createRopProveCommand(dependencies: RopProveCommandDependencies): (...args: unknown[]) => DxResult {
   const controller = new ProofController(dependencies);
@@ -100,7 +123,7 @@ export function createRopProveCommand(dependencies: RopProveCommandDependencies)
         Checkpoint: `${session.checkpointIndex}/${session.plan.checkpoints.length}`,
         Gadgets: `${session.plan.steps.filter((step) => step.kind === "gadget").length} of ${session.plan.steps.length} words`,
         Next: session.ownedBreakpoint ? `0x${session.ownedBreakpoint.address.toString(16).toUpperCase().padStart(8, "0")}` : "none",
-        Reason: session.objectiveReason,
+        Reason: executionProblem(session) ?? session.objectiveReason,
       });
     } else if (outcome.orphanResults) {
       for (const result of outcome.orphanResults) rows.push({ Session: "orphan", State: result.status, Execution: "UNVERIFIED", Objective: "UNVERIFIED", Checkpoint: "n/a" });

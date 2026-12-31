@@ -61,18 +61,31 @@ function iterable(value: unknown): unknown[] {
   try { return value ? Array.from(value as Iterable<unknown>) : []; } catch { return []; }
 }
 
-function parseBreakpoint(line: string): BreakpointSnapshot | undefined {
-  const marker = /(osed-proof:v[^\s";]+)/i.exec(line)?.[1];
-  const match = /^\s*(\d+)\s+\w+\s+([0-9a-f`]+)/i.exec(line);
-  if (!match || !marker) return undefined;
-  return {
-    id: Number(match[1]),
-    address: BigInt(`0x${match[2].replace(/`/g, "")}`),
-    enabled: !/^\s*\d+\s+d/i.test(line),
-    oneShot: /\/1|one.?shot/i.test(line) || marker.startsWith("osed-proof:"),
-    marker,
-    command: line,
-  };
+/**
+ * Parse `bl` output. WinDbg versions differ: newer ones print the "Disable Clear" link text before the
+ * address, and flags or the breakpoint command may sit in different places. Only the ID, a full-width
+ * address and our marker are relied on.
+ */
+export function parseBreakpointList(lines: string[]): BreakpointSnapshot[] {
+  const entries: string[] = [];
+  for (const line of lines) {
+    if (/^\s*\d+\s+[a-z]/i.test(line)) entries.push(line);
+    else if (entries.length > 0) entries[entries.length - 1] += ` ${line.trim()}`;
+  }
+  return entries.flatMap((entry): BreakpointSnapshot[] => {
+    const marker = /(osed-proof:v[^\s";]+)/i.exec(entry)?.[1];
+    const head = /^\s*(\d+)\s+([a-z])/i.exec(entry);
+    const address = /\s([0-9a-f]{8}`[0-9a-f]{8}|[0-9a-f]{16}|[0-9a-f]{8})(?=\s|$)/i.exec(entry)?.[1];
+    if (!marker || !head || !address) return [];
+    return [{
+      id: Number(head[1]),
+      address: BigInt(`0x${address.replace(/`/g, "")}`),
+      enabled: head[2].toLowerCase() !== "d",
+      oneShot: true, // Proof markers are only ever attached to `bp /1`.
+      marker,
+      command: entry,
+    }];
+  });
 }
 
 function hashFile(path: string): string | undefined {
@@ -126,7 +139,7 @@ export class WinDbgProofAdapter implements ProofDebuggerAdapter {
   }
 
   listBreakpoints(): AdapterResult<BreakpointSnapshot[]> {
-    try { return ok(command("bl").map(parseBreakpoint).filter((entry): entry is BreakpointSnapshot => entry !== undefined)); }
+    try { return ok(parseBreakpointList(command("bl"))); }
     catch (error) { return fail("breakpoint-list-failed", error instanceof Error ? error.message : String(error)); }
   }
 
@@ -138,7 +151,7 @@ export class WinDbgProofAdapter implements ProofDebuggerAdapter {
       if (!listed.ok) return listed;
       const found = listed.value.find((entry) => entry.address === address && entry.marker === marker);
       return found ? ok({ id: found.id, address, enabled: found.enabled, oneShot: found.oneShot, marker })
-        : fail("breakpoint-unconfirmed", "WinDbg did not report the newly created proof breakpoint.");
+        : fail("breakpoint-unconfirmed", `The breakpoint at 0x${address.toString(16)} was requested but not recognized in bl output, so it may still be set. bl printed: ${command("bl").map((line) => line.trim()).filter(Boolean).join(" | ") || "nothing"}`);
     } catch (error) {
       return fail("breakpoint-set-failed", error instanceof Error ? error.message : String(error));
     }

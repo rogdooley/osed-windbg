@@ -113,4 +113,12 @@ describe("rop.prove positional arguments", () => {
     prove("cancel", true);
     expect(results[1].findings[0]).toMatchObject({ session: { state: "CANCELLED" }, orphanResults: [] });
   });
+
+  test("a breakpoint that cannot be armed is reported in the Reason column", () => {
+    const { adapter, prove } = setup();
+    adapter.setOneShot = () => ({ ok: false, error: { code: "breakpoint-unconfirmed", message: "not recognized in bl output" } });
+    const row = prove("guided", "10006000 10007000").rows[0];
+    expect(row).toMatchObject({ State: "UNVERIFIED", Next: "none" });
+    expect(row.Reason).toContain("do not continue with g: not recognized in bl output");
+  });
 });
