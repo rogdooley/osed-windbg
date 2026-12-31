@@ -11966,10 +11966,10 @@ var osed_bundle = (() => {
         value = true ? "1.0.4" : globalThis[key2];
         break;
       case "__OSED_BUILD_TIME__":
-        value = true ? "2026-12-31T16:21:00.127Z" : globalThis[key2];
+        value = true ? "2026-12-31T23:24:53.018Z" : globalThis[key2];
         break;
       case "__OSED_GIT_COMMIT__":
-        value = true ? "1f636d4cbe94" : globalThis[key2];
+        value = true ? "57a689f608a4" : globalThis[key2];
         break;
     }
     return typeof value === "string" && value.length > 0 ? value : fallback;
@@ -18892,22 +18892,6 @@ var osed_bundle = (() => {
       if (exploitStale) return exploitStale;
       const options = isPlainObject(args[0]) ? args[0] : { api: args[0], shellcode: args[1], badchars: args[2], module: args[3], offset: args[4] };
       const DEP_BYPASS_APIS = ["VirtualProtect", "VirtualAlloc", "WriteProcessMemory", "VirtualProtectEx", "VirtualAllocEx"];
-      const discoverIatSlot = (apiName) => {
-        var _a2;
-        const iatName = API_IAT_NAMES[apiName];
-        if (!iatName) return void 0;
-        try {
-          const dxResult = dependencies.findIat(iatName);
-          if ((dxResult == null ? void 0 : dxResult.rows) && dxResult.rows.length > 0) {
-            const firstRow = dxResult.rows[0];
-            const slotStr = String((_a2 = firstRow.Slot) != null ? _a2 : "");
-            const match = /0x([0-9a-fA-F]+)/i.exec(slotStr);
-            if (match) return parseInt(match[1], 16) >>> 0;
-          }
-        } catch (e) {
-        }
-        return void 0;
-      };
       const isDwordBadcharFree = (value, bad) => {
         if (bad.length === 0) return true;
         const badSet = new Set(bad.map((b) => b & 255));
@@ -18916,14 +18900,49 @@ var osed_bundle = (() => {
         return true;
       };
       const badchars = dependencies.parseBadcharsOption(options.badchars);
+      const preferredModule = typeof options.module === "string" ? options.module.trim().toLowerCase() : void 0;
+      const isStableAddr = dependencies.buildStableAddressPredicate();
+      const discoverIatSlot = (apiName) => {
+        var _a2;
+        const iatName = API_IAT_NAMES[apiName];
+        if (!iatName) return void 0;
+        try {
+          const dxResult = dependencies.findIat(iatName);
+          if (!(dxResult == null ? void 0 : dxResult.rows) || dxResult.rows.length === 0) return void 0;
+          const parsed = [];
+          for (let i = 0; i < dxResult.rows.length; i++) {
+            const row = dxResult.rows[i];
+            const match = /0x([0-9a-fA-F]+)/i.exec(String((_a2 = row.Slot) != null ? _a2 : ""));
+            if (!match) continue;
+            const slot = parseInt(match[1], 16) >>> 0;
+            const owner = typeof row.Owner === "string" ? row.Owner : void 0;
+            parsed.push({
+              slot,
+              stable: isStableAddr(BigInt(slot)),
+              clean: isDwordBadcharFree(slot, badchars),
+              owner,
+              index: i
+            });
+          }
+          if (parsed.length === 0) return void 0;
+          const ownerMatches = (owner) => preferredModule !== void 0 && owner !== void 0 && owner.toLowerCase().includes(preferredModule);
+          const score = (r) => (r.stable ? 4 : 0) + (r.clean ? 2 : 0) + (ownerMatches(r.owner) ? 1 : 0);
+          parsed.sort((a, b) => score(b) - score(a) || a.index - b.index);
+          const best = parsed[0];
+          return { slot: best.slot, stable: best.stable, clean: best.clean, owner: best.owner };
+        } catch (e) {
+        }
+        return void 0;
+      };
       const isAutoApi = String((_a = options.api) != null ? _a : "").toLowerCase() === "auto";
       let strategyName;
       if (isAutoApi) {
         section("API Auto-Selection");
         info("Evaluating DEP bypass candidates...");
         const candidates2 = rankApiCandidates(DEP_BYPASS_APIS, (apiName) => {
-          const slot = discoverIatSlot(apiName);
-          return { slot, slotClean: slot !== void 0 ? isDwordBadcharFree(slot, badchars) : false };
+          var _a2;
+          const found = discoverIatSlot(apiName);
+          return { slot: found == null ? void 0 : found.slot, slotClean: (_a2 = found == null ? void 0 : found.clean) != null ? _a2 : false };
         });
         for (const c of candidates2) {
           const status = c.iatSlot !== void 0 ? `${hex32(c.iatSlot)}${c.slotClean ? "" : " [BADCHAR]"}` : "not found";
@@ -18956,9 +18975,21 @@ var osed_bundle = (() => {
         iatSlotAddr = Number(options.iatSlot) >>> 0;
         info(`IAT slot: ${hex32(iatSlotAddr)} (user-supplied)`);
       } else {
-        iatSlotAddr = discoverIatSlot(strategyName);
-        if (iatSlotAddr !== void 0) {
-          info(`IAT slot: ${hex32(iatSlotAddr)} (auto-discovered for ${strategyName})`);
+        const found = discoverIatSlot(strategyName);
+        iatSlotAddr = found == null ? void 0 : found.slot;
+        if ((found == null ? void 0 : found.slot) !== void 0) {
+          const ownerNote = found.owner ? `, owner ${found.owner}` : "";
+          info(`IAT slot: ${hex32(found.slot)} (auto-discovered for ${strategyName}${ownerNote})`);
+          if (!found.stable) {
+            const warning = `Auto-discovered IAT slot ${hex32(found.slot)} is in a module that relocates under ASLR; its address will change between runs. Pass a slot in a non-relocating module via iatSlot, or run sc.iat_find("${strategyName}") to choose one.`;
+            allWarnings.push(warning);
+            warn(warning);
+          }
+          if (!found.clean) {
+            const warning = `Auto-discovered IAT slot ${hex32(found.slot)} contains a bad character; it cannot be written as a chain operand. Pass a clean slot via iatSlot, or run sc.iat_find("${strategyName}").`;
+            allWarnings.push(warning);
+            warn(warning);
+          }
         } else {
           allWarnings.push(`Could not auto-discover IAT slot for ${strategyName}. Pass iatSlot manually, or run: dx @$osed().sc.iat_find("${strategyName}")`);
           warn(`IAT slot not found \u2014 use iatSlot parameter or run sc.iat_find("${strategyName}")`);
