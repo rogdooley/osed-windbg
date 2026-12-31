@@ -10104,19 +10104,28 @@ var osed_bundle = (() => {
       return [];
     }
   }
-  function parseBreakpoint(line) {
-    var _a;
-    const marker = (_a = /(osed-proof:v[^\s";]+)/i.exec(line)) == null ? void 0 : _a[1];
-    const match = /^\s*(\d+)\s+\w+\s+([0-9a-f`]+)/i.exec(line);
-    if (!match || !marker) return void 0;
-    return {
-      id: Number(match[1]),
-      address: BigInt(`0x${match[2].replace(/`/g, "")}`),
-      enabled: !/^\s*\d+\s+d/i.test(line),
-      oneShot: /\/1|one.?shot/i.test(line) || marker.startsWith("osed-proof:"),
-      marker,
-      command: line
-    };
+  function parseBreakpointList(lines) {
+    const entries = [];
+    for (const line of lines) {
+      if (/^\s*\d+\s+[a-z]/i.test(line)) entries.push(line);
+      else if (entries.length > 0) entries[entries.length - 1] += ` ${line.trim()}`;
+    }
+    return entries.flatMap((entry) => {
+      var _a, _b;
+      const marker = (_a = /(osed-proof:v[^\s";]+)/i.exec(entry)) == null ? void 0 : _a[1];
+      const head = /^\s*(\d+)\s+([a-z])/i.exec(entry);
+      const address = (_b = /\s([0-9a-f]{8}`[0-9a-f]{8}|[0-9a-f]{16}|[0-9a-f]{8})(?=\s|$)/i.exec(entry)) == null ? void 0 : _b[1];
+      if (!marker || !head || !address) return [];
+      return [{
+        id: Number(head[1]),
+        address: BigInt(`0x${address.replace(/`/g, "")}`),
+        enabled: head[2].toLowerCase() !== "d",
+        oneShot: true,
+        // Proof markers are only ever attached to `bp /1`.
+        marker,
+        command: entry
+      }];
+    });
   }
   function hashFile(path) {
     var _a, _b, _c, _d, _e, _f, _g;
@@ -10167,7 +10176,7 @@ var osed_bundle = (() => {
     }
     listBreakpoints() {
       try {
-        return ok(command("bl").map(parseBreakpoint).filter((entry) => entry !== void 0));
+        return ok(parseBreakpointList(command("bl")));
       } catch (error2) {
         return fail("breakpoint-list-failed", error2 instanceof Error ? error2.message : String(error2));
       }
@@ -10179,7 +10188,7 @@ var osed_bundle = (() => {
         const listed = this.listBreakpoints();
         if (!listed.ok) return listed;
         const found = listed.value.find((entry) => entry.address === address && entry.marker === marker);
-        return found ? ok({ id: found.id, address, enabled: found.enabled, oneShot: found.oneShot, marker }) : fail("breakpoint-unconfirmed", "WinDbg did not report the newly created proof breakpoint.");
+        return found ? ok({ id: found.id, address, enabled: found.enabled, oneShot: found.oneShot, marker }) : fail("breakpoint-unconfirmed", `The breakpoint at 0x${address.toString(16)} was requested but not recognized in bl output, so it may still be set. bl printed: ${command("bl").map((line) => line.trim()).filter(Boolean).join(" | ") || "nothing"}`);
       } catch (error2) {
         return fail("breakpoint-set-failed", error2 instanceof Error ? error2.message : String(error2));
       }
@@ -11939,10 +11948,10 @@ var osed_bundle = (() => {
         value = true ? "1.0.4" : globalThis[key2];
         break;
       case "__OSED_BUILD_TIME__":
-        value = true ? "2026-12-31T13:54:40.489Z" : globalThis[key2];
+        value = true ? "2026-12-31T16:13:17.892Z" : globalThis[key2];
         break;
       case "__OSED_GIT_COMMIT__":
-        value = true ? "dc34aa5265c7" : globalThis[key2];
+        value = true ? "423c7a06720c" : globalThis[key2];
         break;
     }
     return typeof value === "string" && value.length > 0 ? value : fallback;
@@ -18663,10 +18672,29 @@ var osed_bundle = (() => {
         throw new Error(`Unknown mode or action "${String(args[0])}". Usage: ${USAGE}`);
     }
   }
+  function executionProblem(session) {
+    var _a, _b;
+    if (session.state === "UNVERIFIED" || session.state === "STALE_TARGET") {
+      const detail = (_a = session.events[session.events.length - 1]) == null ? void 0 : _a.detail;
+      const reason = (_b = detail == null ? void 0 : detail.reason) != null ? _b : Array.isArray(detail == null ? void 0 : detail.reasons) ? detail.reasons.join("; ") : detail == null ? void 0 : detail.status;
+      return `Proof stopped, do not continue with g: ${String(reason != null ? reason : "unknown reason")}`;
+    }
+    const last = session.observations[session.observations.length - 1];
+    if (session.state === "FAILED" || (last == null ? void 0 : last.outcome) === "UNEXPECTED_STOP") return last == null ? void 0 : last.reason;
+    if (session.state === "EXECUTION_COMPLETE" && session.executionStatus === "UNVERIFIED") {
+      const reasons = [
+        ...session.baselineFingerprint.incompleteReasons,
+        ...session.plan.incompleteReasons,
+        ...session.observations.flatMap((entry) => entry.assertions.filter((assertion) => assertion.status === "UNVERIFIED").map((assertion) => `${assertion.subject} at checkpoint ${entry.checkpointId}: ${assertion.reason}`))
+      ];
+      return reasons.length > 0 ? reasons.join("; ") : void 0;
+    }
+    return void 0;
+  }
   function createRopProveCommand(dependencies) {
     const controller = new ProofController(dependencies);
     return (...args) => {
-      var _a;
+      var _a, _b;
       if (args.length === 1 && args[0] === "help") return dependencies.help("rop.prove");
       let options;
       let outcome;
@@ -18700,7 +18728,7 @@ var osed_bundle = (() => {
           Checkpoint: `${session.checkpointIndex}/${session.plan.checkpoints.length}`,
           Gadgets: `${session.plan.steps.filter((step) => step.kind === "gadget").length} of ${session.plan.steps.length} words`,
           Next: session.ownedBreakpoint ? `0x${session.ownedBreakpoint.address.toString(16).toUpperCase().padStart(8, "0")}` : "none",
-          Reason: session.objectiveReason
+          Reason: (_a = executionProblem(session)) != null ? _a : session.objectiveReason
         });
       } else if (outcome.orphanResults) {
         for (const result3 of outcome.orphanResults) rows.push({ Session: "orphan", State: result3.status, Execution: "UNVERIFIED", Objective: "UNVERIFIED", Checkpoint: "n/a" });
@@ -18712,7 +18740,7 @@ var osed_bundle = (() => {
         args: __spreadValues({}, options),
         success: outcome.success,
         findings: [outcome],
-        warnings: ((_a = outcome.session) == null ? void 0 : _a.executionStatus) === "UNVERIFIED" ? ["Execution remains UNVERIFIED.", ...outcome.session.plan.incompleteReasons] : [],
+        warnings: ((_b = outcome.session) == null ? void 0 : _b.executionStatus) === "UNVERIFIED" ? ["Execution remains UNVERIFIED.", ...outcome.session.plan.incompleteReasons] : [],
         errors
       });
       return toDxResult("ROP Proof", rows);
