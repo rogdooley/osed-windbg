@@ -36,7 +36,7 @@ Use `dx @$osed().last_result()` to inspect the full structured `CommandResult`.
 | `add_esp` | `dx @$osed().add_esp(module?, maxResults?, executableOnly?, mode?)` | `dx @$osed().add_esp("essfunc")` | Finds `add esp, N ; ret` gadgets. |
 | `pivots` | `dx @$osed().pivots(module?, maxResults?, executableOnly?, mode?)` | `dx @$osed().pivots("essfunc")` | Finds stack pivot candidates. Uses ESP patterns on x86 and RSP patterns on x64. |
 | `seh_ppr` | `dx @$osed().seh_ppr(module?, exclude?, maxResults?, executableOnly?, mode?)` | `dx @$osed().seh_ppr("libspp.dll", "00 0A 0D")` | Finds and ranks `pop ; pop ; ret` gadgets. |
-| `encode` | `dx @$osed().encode(shellcode, exclude?, key?)` | `dx @$osed().encode("FC E8 ...", "00 0A 0D")` | XOR-encodes shellcode to avoid bad characters. |
+| `encode` | `dx @$osed().encode(shellcode, exclude?, key?)` | `dx @$osed().encode("FC E8 ...", "00 0A 0D")` | XOR-encodes shellcode to avoid bad characters. Accepts up to 65535 bytes. The decoder stub is 21 bytes for payloads up to 255 bytes and 23 bytes above that; its fixed bytes are also checked against the exclusions. |
 | `nop` | `dx @$osed().nop(length, byte?)` | `dx @$osed().nop(16)` | Generates a NOP sled. |
 | `rop_template` | `dx @$osed().rop_template(api?, module?)` | `dx @$osed().rop_template("VirtualProtect", "essfunc")` | Prints a commented ROP chain skeleton. Supports VirtualProtect, WriteProcessMemory, LoadLibraryA, GetProcAddress. |
 | `code_caves` | `dx @$osed().code_caves(module?, minSize?, maxResults?, badChars?, capability?)` | `dx @$osed().code_caves("essfunc", 100)` | Finds padding caves in PE sections and classifies their permissions, stability, and bad-character suitability. |
@@ -301,6 +301,11 @@ dx @$osed().rop.query("terminator", "CALL", false, true)
 | `rop.gadget_info` | `dx @$osed().rop.gadget_info(address)` | `dx @$osed().rop.gadget_info(0x10154112)` | Shows a gadget's semantic effects, side effects, locations, and byte safety. |
 | `rop.chain_edit` | `dx @$osed().rop.chain_edit(stepIndex, address)` | `dx @$osed().rop.chain_edit(0, 0x625011AF)` | Replaces a gadget in the last generated chain and re-emits the Python layout. |
 | `rop.memory_plan` | `dx @$osed().rop.memory_plan(baseOffset?)` | `dx @$osed().rop.memory_plan(0x218)` | Visualizes the last generated chain DWORD-by-DWORD. |
+| `rop.plan` | `dx @$osed().rop.plan(strategy, apiResolution?)` | `dx @$osed().rop.plan("VirtualProtect", "iat")` | Reports feasible strategies and preconditions from the loaded corpus, and assigns the plan ID used by the next three helpers. |
+| `rop.emit` | `dx @$osed().rop.emit(planId, strategyId?)` | `dx @$osed().rop.emit(1, 3)` | Ranks and assigns concrete gadgets for a plan. The result is a gadget assignment, not an executable chain. |
+| `rop.synthesize` | `dx @$osed().rop.synthesize(planId)` | `dx @$osed().rop.synthesize(1)` | Builds a stack layout from a plan and the exploit state captured by `triage()`. See [Synthesis results](#synthesis-results). |
+| `rop.export` | `dx @$osed().rop.export(planId, path?)` | `dx @$osed().rop.export(1, "C:\\labs\\rop.py")` | Prints or writes emitted gadgets, and the synthesized layout when available, as a Python stub. |
+| `rop.pivots` | `dx @$osed().rop.pivots(register?, minDelta?, verbose?)` | `dx @$osed().rop.pivots("eax")` | Ranks stack pivots from the corpus as `register`, `esp-adjust`, or `memory`. |
 | `rop.corpus.report` | `dx @$osed().rop.corpus.report(path?)` | `dx @$osed().rop.corpus.report("C:\\labs\\rop-gadgets.txt")` | Prints or writes a human-readable, deterministic gadget inventory. |
 | `rop.corpus.rescan` | `dx @$osed().rop.corpus.rescan(modules?)` | `dx @$osed().rop.corpus.rescan()` | Rebuilds a live corpus after a target relaunch, retaining its bad-character set. |
 
@@ -326,6 +331,21 @@ dx @$osed().rop.query("memoryReads", true)
 dx @$osed().rop.query("capability", "ARITHMETIC")
 dx @$osed().rop.query("capability", "REGISTER_ADD")
 ```
+
+### Synthesis results
+
+`rop.synthesize` evaluates three entry paths in order: `RET_TO_FRAME` (a `ret`
+gadget in saved EIP), `DIRECT_API` (the API address in saved EIP), and
+`PIVOT_TO_FRAME` (a stack pivot). It reports one of these statuses:
+
+- `complete`: a layout was produced with no bad characters in concrete values.
+- `complete-with-violations`: a layout was produced, but a concrete value
+  contains a bad character.
+- `blocked`: a structural requirement is missing.
+
+The exploit state holds the crash geometry, registers, and constraints that
+`triage()` captured. Use `exploit.state()` to view it and `exploit.clear()` to
+reset it. Run `triage()` again after the target moves to a different crash state.
 
 ### Automatic value construction
 
@@ -407,6 +427,7 @@ The `sc` namespace exposes module, PE, export, hash, and IAT helpers.
 | `sc.iat` | `dx @$osed().sc.iat(module?, filter?)` | `dx @$osed().sc.iat("app.exe", "Virtual")` | Enumerates imported addresses for a module, optionally filtering by DLL or symbol substring. |
 | `sc.iat_find` | `dx @$osed().sc.iat_find(symbol)` | `dx @$osed().sc.iat_find("VirtualAlloc")` | Searches all loaded modules for matching IAT entries. |
 | `sc.iat_ptr` | `dx @$osed().sc.iat_ptr(module, symbol)` | `dx @$osed().sc.iat_ptr("app.exe", "VirtualAlloc")` | Resolves an IAT slot and target pointer for one symbol. |
+| `sc.iat_scan` | `dx @$osed().sc.iat_scan(badchars?)` | `dx @$osed().sc.iat_scan("00 0A 0D")` | Lists the IAT slots of every loaded module and flags which slot addresses are free of bad characters. |
 
 ## Runtime Helpers
 

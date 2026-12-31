@@ -71,12 +71,8 @@ dx @$osed().rop.scan_live("modulename.dll", "00 0A 0D")
 ```
 
 Replace `modulename.dll` with your target module and `"00 0A 0D"` with
-your actual bad characters (space-delimited hex bytes). Add `true` as the
-third argument to restrict to executable sections only:
-
-```js
-dx @$osed().rop.scan_live("modulename.dll", "00 0A 0D", true)
-```
+your actual bad characters (space-delimited hex bytes). Each scan replaces the
+active corpus unless you pass `true` as the third argument (`append`).
 
 This runs two scanners:
 - **Pattern scanner** — matches known byte sequences ending in `ret` (`C3`)
@@ -88,10 +84,10 @@ All discovered gadgets pass through the semantic pipeline (instruction
 parsing, effect composition, capability derivation, scoring) and addresses
 containing bad-character bytes are filtered out.
 
-You can scan multiple modules — results accumulate into a single corpus:
+To combine several modules in one corpus, append each scan after the first:
 
 ```js
-dx @$osed().rop.scan_live("module1.dll", "00 0A 0D", true)
+dx @$osed().rop.scan_live("module1.dll", "00 0A 0D")
 dx @$osed().rop.scan_live("module2.dll", "00 0A 0D", true)
 ```
 
