@@ -11489,7 +11489,7 @@ var osed_bundle = (() => {
     },
     {
       name: "rop.setup",
-      description: "Packs a whole set of target registers into a clobber-safe load sequence \u2014 the tool for staging a PUSHAD or stdcall frame. Exploits multi-pop gadgets to set several registers per gadget and orders gadgets so none overwrites an already-finalized register; reports honest conflicts when no ordering works. Values must be badchar-free (build tainted values with rop.construct first). Unlike rop.construct, it reasons about all target registers at once. x86 only: multi-register packing uses sub-register parent mapping and PUSHAD/stdcall framing. On an x64 target this command declines \u2014 use rop.synthesize/rop.generate, whose fastcall frame loads RCX/RDX/R8/R9 directly, or rop.construct for a single 64-bit register.",
+      description: "Packs a whole set of target registers into a clobber-safe load sequence \u2014 the tool for staging a PUSHAD or stdcall frame. Exploits multi-pop gadgets to set several registers per gadget and orders gadgets so none overwrites an already-finalized register; reports honest conflicts when no ordering works. Values must be badchar-free (build tainted values with rop.construct first). Unlike rop.construct, it reasons about all target registers at once. x86 only: multi-register packing uses sub-register parent mapping and PUSHAD/stdcall framing. On an x64 target this command declines \u2014 use rop.plan and then rop.synthesize, whose fastcall frame loads RCX/RDX/R8/R9 directly, or rop.construct for a single 64-bit register.",
       usage: 'dx @$osed().rop.setup("reg=value reg=value ...", badchars?)',
       examples: [
         'dx @$osed().rop.setup("edi=0x10001000 ebx=0x40", "00 0A 0D")',
@@ -11915,16 +11915,16 @@ var osed_bundle = (() => {
         value = true ? "1.0.4" : globalThis[key2];
         break;
       case "__OSED_BUILD_TIME__":
-        value = true ? "2026-12-30T23:41:32.214Z" : globalThis[key2];
+        value = true ? "2026-12-31T03:21:18.799Z" : globalThis[key2];
         break;
       case "__OSED_GIT_COMMIT__":
-        value = true ? "be0c6cfa6c64" : globalThis[key2];
+        value = true ? "68659653c92e" : globalThis[key2];
         break;
     }
     return typeof value === "string" && value.length > 0 ? value : fallback;
   }
   function readBuildBoolean(key2, fallback) {
-    const value = true ? true : globalThis[key2];
+    const value = true ? false : globalThis[key2];
     return typeof value === "boolean" ? value : fallback;
   }
   function getVersionInfo() {
@@ -20866,7 +20866,7 @@ var osed_bundle = (() => {
       const setupStale = staleCorpusGuard("Register Setup", "rop.setup");
       if (setupStale) return setupStale;
       if (getPointerSize() === 8) {
-        const msg = "rop.setup (multi-register packing) is x86-only. On x64, use rop.generate \u2014 the fastcall synthesizer loads RCX/RDX/R8/R9 and the shadow space directly. For a single 64-bit register, use rop.construct.";
+        const msg = "rop.setup (multi-register packing) is x86-only. On x64, run rop.plan and then rop.synthesize, which loads RCX/RDX/R8/R9 and reserves the shadow space. For a single 64-bit register, use rop.construct.";
         const rows2 = [{ Error: msg }];
         renderRows("Register Setup", rows2);
         setResult({ command: "rop.setup", args: {}, success: false, findings: [], warnings: [], errors: [msg] });
